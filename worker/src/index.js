@@ -80,9 +80,9 @@ export function normalizeInput(input) {
 async function withSession(request, env, cfg, fn, ctx = {}) {
   const session = await Session.load(request, env, cfg.sessionTtl);
   const res = await fn(session);
-  // Persist after responding when the runtime supports it; otherwise await (tests, dev).
-  if (session.dirty && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(session.save());
-  else await session.save();
+  // Persist before responding so the very next request (e.g. a redirect target) sees new cookies.
+  // save() never throws, so KV hiccups cannot break the response.
+  await session.save();
   if (session.isNew && res.status !== 101) {
     const secure = new URL(request.url).protocol === "https:";
     const r = new Response(res.body, res);
