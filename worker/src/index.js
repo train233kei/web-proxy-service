@@ -1,0 +1,204 @@
+// Cloudflare Worker entry point and router.
+import { loadConfig } from "./config.js";
+import { ProxyError, PROXY_PREFIX, WS_PREFIX, proxify } from "./urlcodec.js";
+import { validateTarget } from "./ssrf.js";
+import { Session, sessionCookieHeader, clearSessionCookieHeader } from "./session.js";
+import { proxyRequest, refererTarget } from "./proxy.js";
+import { proxyWebSocket } from "./websocket.js";
+import { parseSetCookie, storeCookie } from "./cookies.js";
+import { CLIENT_JS } from "./client.js";
+
+export const VERSION = "1.0.0";
+const rateBuckets = new Map();
+
+function rateLimited(request, cfg) {
+  if (!cfg.rateLimitPerMinute) return false;
+  const ip = request.headers.get("cf-connecting-ip") || "local";
+  const now = Date.now();
+  const minute = Math.floor(now / 60000);
+  const b = rateBuckets.get(ip);
+  if (!b || b.minute !== minute) {
+    rateBuckets.set(ip, { minute, count: 1 });
+    if (rateBuckets.size > 10000) rateBuckets.clear();
+    return false;
+  }
+  b.count++;
+  return b.count > cfg.rateLimitPerMinute;
+}
+
+function corsHeaders(request, cfg) {
+  const origin = request.headers.get("origin");
+  const h = new Headers();
+  if (origin && cfg.frontendUrl && origin === new URL(cfg.frontendUrl).origin) {
+    h.set("access-control-allow-origin", origin);
+    h.set("access-control-allow-methods", "GET, POST, OPTIONS");
+    h.set("access-control-allow-headers", "content-type");
+    h.set("access-control-max-age", "86400");
+    h.set("vary", "origin");
+  }
+  return h;
+}
+
+function json(data, status = 200, extra = new Headers()) {
+  const h = new Headers(extra);
+  h.set("content-type", "application/json; charset=utf-8");
+  h.set("cache-control", "no-store");
+  return new Response(JSON.stringify(data), { status, headers: h });
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+export function errorResponse(err, request, cfg) {
+  const status = err instanceof ProxyError ? err.status : 500;
+  const code = err instanceof ProxyError ? err.code : "internal_error";
+  const message = err instanceof ProxyError ? err.message : "Unexpected proxy error";
+  const accept = request.headers.get("accept") || "";
+  const dest = request.headers.get("sec-fetch-dest") || "";
+  if (accept.includes("text/html") && (dest === "document" || dest === "")) {
+    const home = cfg.frontendUrl || "/";
+    const html = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Proxy error ${status}</title>
+<style>body{font-family:system-ui,sans-serif;background:#0f1115;color:#e6e8ec;display:grid;place-items:center;min-height:100vh;margin:0}
+main{max-width:560px;padding:32px;border:1px solid #262a33;border-radius:12px;background:#151821}
+h1{font-size:20px;margin:0 0 8px}code{background:#1e2230;padding:2px 6px;border-radius:4px}a{color:#7aa2ff}</style></head>
+<body><main><h1>プロキシエラー (${status})</h1><p>${escapeHtml(message)}</p><p>コード: <code>${escapeHtml(code)}</code></p><p><a href="${escapeHtml(home)}">トップへ戻る</a></p></main></body></html>`;
+    return new Response(html, { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+  }
+  return json({ error: { status, code, message } }, status);
+}
+
+/** Normalise free-form user input into a URL (or a search query). */
+export function normalizeInput(input) {
+  const s = String(input || "").trim();
+  if (!s) throw new ProxyError(400, "missing_url", "URL is required");
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) return new URL(s);
+  if (!/\s/.test(s) && /^[^\s/]+\.[^\s/]{2,}(\/.*)?$/.test(s)) return new URL("https://" + s);
+  return new URL("https://duckduckgo.com/html/?q=" + encodeURIComponent(s));
+}
+
+async function withSession(request, env, cfg, fn) {
+  const session = await Session.load(request, env, cfg.sessionTtl);
+  const res = await fn(session);
+  await session.save();
+  if (session.isNew && res.status !== 101) {
+    const secure = new URL(request.url).protocol === "https:";
+    const r = new Response(res.body, res);
+    r.headers.append("set-cookie", sessionCookieHeader(session.id, cfg.sessionTtl, secure));
+    return r;
+  }
+  return res;
+}
+
+export async function handle(request, env = {}, ctx = {}, deps = {}) {
+  const cfg = loadConfig(env);
+  const url = new URL(request.url);
+  const path = url.pathname;
+
+  try {
+    if (rateLimited(request, cfg)) throw new ProxyError(429, "rate_limited", "Too many requests");
+
+    if (request.method === "OPTIONS" && path.startsWith("/api/")) {
+      return new Response(null, { status: 204, headers: corsHeaders(request, cfg) });
+    }
+
+    if (path === "/" || path === "") {
+      if (cfg.frontendUrl) return Response.redirect(cfg.frontendUrl, 302);
+      return json({ service: "web-proxy-worker", version: VERSION, usage: "/go?url=https://example.com" });
+    }
+
+    if (path === "/api/health") {
+      return json({ ok: true, version: VERSION, kv: Boolean(env.SESSIONS), websocket: cfg.enableWebSocket, allowlist: cfg.allowedHosts.length > 0 }, 200, corsHeaders(request, cfg));
+    }
+
+    if (path === "/api/resolve") {
+      // Validates input without fetching; used by the frontend for instant feedback.
+      const target = normalizeInput(url.searchParams.get("url"));
+      validateTarget(target, cfg, url.hostname);
+      return json({ ok: true, target: target.href, proxyUrl: proxify(target.href, url.origin) }, 200, corsHeaders(request, cfg));
+    }
+
+    if (path === "/__px/client.js") {
+      return new Response(CLIENT_JS, {
+        headers: { "content-type": "application/javascript; charset=utf-8", "cache-control": "public, max-age=300" },
+      });
+    }
+
+    if (path === "/go") {
+      const target = normalizeInput(url.searchParams.get("url"));
+      validateTarget(target, cfg, url.hostname);
+      return Response.redirect(proxify(target.href, url.origin), 302);
+    }
+
+    if (path === "/__px/cookie" && request.method === "POST") {
+      return await withSession(request, env, cfg, async (session) => {
+        const body = await request.json().catch(() => ({}));
+        let target;
+        try {
+          target = new URL(body.url);
+          validateTarget(target, cfg, url.hostname);
+        } catch {
+          throw new ProxyError(400, "invalid_target", "Invalid cookie URL");
+        }
+        const c = parseSetCookie(String(body.cookie || "").slice(0, 4096), target);
+        if (!c || c.httpOnly) return json({ ok: false }, 400);
+        if (storeCookie(session.jar, c, Date.now(), { fromScript: true })) session.dirty = true;
+        return json({ ok: true });
+      });
+    }
+
+    if (path === "/__px/clear") {
+      const session = await Session.load(request, env, cfg.sessionTtl);
+      await session.destroy();
+      const secure = url.protocol === "https:";
+      const headers = new Headers({ "set-cookie": clearSessionCookieHeader(secure), "cache-control": "no-store" });
+      if (cfg.frontendUrl) {
+        headers.set("location", cfg.frontendUrl + (cfg.frontendUrl.includes("?") ? "&" : "?") + "cleared=1");
+        return new Response(null, { status: 302, headers });
+      }
+      return json({ ok: true, cleared: true }, 200, headers);
+    }
+
+    if (path === "/__px/session") {
+      return await withSession(request, env, cfg, async (session) =>
+        json({
+          sessionActive: !session.isNew,
+          cookies: session.jar.cookies.map((c) => ({
+            name: c.name,
+            domain: (c.hostOnly ? "" : ".") + c.domain,
+            path: c.path,
+            expires: c.expires ? new Date(c.expires).toISOString() : "session",
+            secure: c.secure,
+            httpOnly: c.httpOnly,
+            sameSite: c.sameSite,
+          })),
+        })
+      );
+    }
+
+    if (path.startsWith(WS_PREFIX)) {
+      return await withSession(request, env, cfg, (session) => proxyWebSocket(request, env, cfg, session, deps));
+    }
+
+    if (path.startsWith(PROXY_PREFIX)) {
+      return await withSession(request, env, cfg, (session) => proxyRequest(request, env, ctx, cfg, session, deps));
+    }
+
+    // Fallback: a page navigated to an absolute path like "/login" without going through the client patch.
+    // Resolve it against the page the browser came from (Referer) and redirect into the proxy.
+    const ref = refererTarget(request, url.origin);
+    if (ref) {
+      const resolved = new URL(path + url.search, ref);
+      validateTarget(resolved, cfg, url.hostname);
+      return new Response(null, { status: 307, headers: { location: proxify(resolved.href, url.origin), "cache-control": "no-store" } });
+    }
+    throw new ProxyError(404, "not_found", "Not found");
+  } catch (err) {
+    if (!(err instanceof ProxyError)) console.error("proxy error", err && err.stack ? err.stack : err);
+    return errorResponse(err, request, cfg);
+  }
+}
+
+export default {
+  fetch: (request, env, ctx) => handle(request, env, ctx),
+};

@@ -1,0 +1,20 @@
+name = "web-proxy-worker"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+[vars]
+# Render frontend URL (used for CORS on /api/* and redirects from "/")
+FRONTEND_URL = ""
+# Comma-separated. Empty = any public host (still SSRF-filtered). Strongly recommended in production.
+ALLOWED_HOSTS = ""
+BLOCKED_HOSTS = ""
+ALLOWED_PORTS = "80,443,8080,8443"
+DNS_CHECK = "true"
+ENABLE_WEBSOCKET = "true"
+RATE_LIMIT_PER_MINUTE = "300"
+SESSION_TTL = "604800"
+
+[[kv_namespaces]]
+binding = "SESSIONS"
+id = "14c02d63d8f942ceacd181d82e06a16f"

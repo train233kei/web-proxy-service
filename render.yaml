@@ -1,0 +1,20 @@
+services:
+  - type: web
+    runtime: static
+    name: web-proxy-frontend
+    rootDir: frontend
+    buildCommand: node build.js
+    staticPublishPath: .
+    envVars:
+      - key: PROXY_BASE
+        value: https://web-proxy-worker.train233kei.workers.dev
+    headers:
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: Referrer-Policy
+        value: no-referrer
+      - path: /*
+        name: Content-Security-Policy
+        value: "default-src 'self'; connect-src 'self' https://*.workers.dev; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'"

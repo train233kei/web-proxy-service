@@ -1,0 +1,12 @@
+{
+  "name": "web-proxy-service",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test worker/test/",
+    "dev:worker": "cd worker && npx wrangler dev",
+    "dev:frontend": "cd frontend && PROXY_BASE=http://localhost:8787 node build.js && python3 -m http.server 3000",
+    "deploy:worker": "cd worker && npx wrangler deploy"
+  }
+}
