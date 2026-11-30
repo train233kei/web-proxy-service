@@ -5,10 +5,15 @@ workers_dev = true
 
 # Required secret (not stored here):  npx wrangler secret put PROXY_SECRET
 # Random 32+ byte value used to derive per-session keys for opaque proxy URL tokens.
+# Required in production:            npx wrangler secret put RELAY_SECRET
+# Shared with the Render relay; without it in X-PX-Relay, requests get 403 (browser never hits the Worker).
 
 [vars]
 # Render frontend URL (used for CORS on /api/* and redirects from "/")
 FRONTEND_URL = ""
+# Origin the browser sees (the Render web service). Defaults to FRONTEND_URL.
+PUBLIC_ORIGIN = ""
+STRICT_CSP = "true"
 # Comma-separated. Empty = any public host (still SSRF-filtered). Strongly recommended in production.
 ALLOWED_HOSTS = ""
 BLOCKED_HOSTS = ""
