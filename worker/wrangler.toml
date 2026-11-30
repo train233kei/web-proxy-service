@@ -21,3 +21,12 @@ SESSION_TTL = "604800"
 [[kv_namespaces]]
 binding = "SESSIONS"
 id = "14c02d63d8f942ceacd181d82e06a16f"
+
+# Strongly consistent session jar storage (KV above is only a fallback).
+[[durable_objects.bindings]]
+name = "SESSION_DO"
+class_name = "SessionStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SessionStore"]

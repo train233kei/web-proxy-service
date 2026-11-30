@@ -6,7 +6,7 @@ Cloudflare Workers をプロキシ本体、Render をフロントエンド（静
 Browser ──▶ Render Static Site (frontend/)      URL入力・履歴・セッション操作
    │
    └──────▶ Cloudflare Worker (worker/)          /go, /p/<target>, /ws/<target>
-                 │  SSRF検査 → Cookie Jar(KV) → 上流fetch → URL書き換え
+                 │  SSRF検査 → Cookie Jar(Durable Object) → 上流fetch → URL書き換え
                  ▼
              Target website
 ```
@@ -30,7 +30,7 @@ Browser ──▶ Render Static Site (frontend/)      URL入力・履歴・セ�
   - レスポンスヘッダーにも宛先は出しません（`x-proxy-target` は廃止）。
   - パス埋め込みのため GET フォーム送信（クエリ置換）でも宛先が失われません。
 - **クライアントランタイム** (`/__px/client.js`): `fetch`、`XMLHttpRequest`、`WebSocket`、`EventSource`、`sendBeacon`、`window.open`、`history.pushState/replaceState`、動的な `src`/`href`/`setAttribute`、`document.cookie` をフック。
-- **Cookie Jar**: セッション ID（`__pxs`, HttpOnly/Secure/SameSite=None ※フロントエンドからのクロスサイト POST でもセッションを維持するため。CSRF はセッション束縛トークンと Origin 検証で防止）ごとに Workers KV へ保存。上流の `Set-Cookie` はブラウザへ渡しません。
+- **Cookie Jar**: セッション ID（`__pxs`, HttpOnly/Secure/SameSite=None ※フロントエンドからのクロスサイト POST でもセッションを維持するため。CSRF はセッション束縛トークンと Origin 検証で防止）ごとに Durable Object（強整合。KV は予備）へ保存。上流の `Set-Cookie` はブラウザへ渡しません。
   - `Domain`（ホスト一致・公開サフィックス拒否）、`Path`（デフォルトパス算出）、`Expires`/`Max-Age`（Max-Age 優先、0 以下で削除）、`Secure`（HTTPS のみ）、`HttpOnly`（スクリプトから不可視・上書き不可）、`SameSite`（Strict/Lax/None、None は Secure 必須、Lax はトップレベル GET のみクロスサイト送信）、`__Host-`/`__Secure-` プレフィックス。
   - クロスサイト判定は Referer から復元した元ページ URL と宛先 URL の登録可能ドメイン比較。
 - **リダイレクト**: `redirect: "manual"` で受け、`Location` をプロキシ URL に書き換えてブラウザに返却（各ホップを再度 SSRF 検査）。
@@ -65,7 +65,8 @@ web-proxy-service/
 │   │   ├── rewrite.js     HTML/CSS/URL 書き換え
 │   │   ├── client.js      ブラウザ側ランタイム
 │   │   ├── cookies.js     Cookie Jar
-│   │   ├── session.js     セッション（KV）
+│   │   ├── session.js     セッション（DO > KV > メモリ）
+│   │   ├── sessiondo.js   Durable Object（セッション単位の Cookie Jar、TTL アラームで自動削除）
 │   │   ├── ssrf.js        SSRF 防御
 │   │   ├── urlcodec.js    URL エンコード
 │   │   └── config.js      環境変数
@@ -109,7 +110,7 @@ openssl rand -hex 32 | npx wrangler secret put PROXY_SECRET   # トークン暗�
 npx wrangler deploy
 ```
 
-GitHub Actions を使う場合は、リポジトリ Secrets に `CLOUDFLARE_API_TOKEN`（Workers Scripts:Edit / Workers KV Storage:Edit）と `CLOUDFLARE_ACCOUNT_ID` を設定すると、`main` への push でテスト後に自動デプロイされます。
+GitHub Actions を使う場合は、リポジトリ Secrets に `CLOUDFLARE_API_TOKEN`（Workers Scripts:Edit / Workers KV Storage:Edit。Durable Object は wrangler.toml の migrations で自動作成）と `CLOUDFLARE_ACCOUNT_ID` を設定すると、`main` への push でテスト後に自動デプロイされます。
 
 ### Render
 
@@ -136,7 +137,7 @@ GitHub Actions を使う場合は、リポジトリ Secrets に `CLOUDFLARE_API_
 
 ## 既知の制約
 
-- Cookie Jar は Workers KV（結果整合性、同一キー書き込みは約1回/秒）に保存します。同一セッションで並行して異なる Cookie が大量に発行されると一部が失われる可能性があります。厳密な一貫性が必要な場合は Durable Objects への置き換えを推奨します（値が変わらない Cookie の再送では書き込みは発生しません）。
+- Cookie Jar はセッションごとの Durable Object に保存します。KV はエッジで最大約60秒キャッシュされる結果整合性のため、リダイレクト直後に Cookie が失われる問題があり、DO（読み取り直後の一貫性あり）に切り替えました。`SESSION_DO` が未設定の環境では KV にフォールバックします。同一セッションで並行する複数レスポンスが同時に異なる Cookie を書き換えた場合は後勝ちになり得ます（値が変わらない Cookie の再送では書き込みは発生しません）。
 
 - `location.href = "/path"` のような直接代入は JS からフックできないため、Referer を用いたフォールバックリダイレクトで処理します。
 - Service Worker、`<iframe srcdoc>` 内の動的コード、WebAssembly 内の通信は書き換え対象外です。

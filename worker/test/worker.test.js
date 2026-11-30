@@ -272,3 +272,74 @@ test("client runtime is valid JS, holds no key itself, and produces the same tok
   const browserCodec = new Function(src + "; return pxCreateCodec(pxHexDec(" + JSON.stringify(key) + "));")();
   assert.equal(`${O}/p/${browserCodec.encode("https://site.example/a?b=1")}`, s.p("https://site.example/a?b=1"));
 });
+
+// --- Durable Object session store -------------------------------------------------------------
+import { SessionStore } from "../src/sessiondo.js";
+
+function mockDurableNamespace() {
+  const instances = new Map();
+  const makeStorage = () => {
+    const m = new Map();
+    return {
+      alarm: null,
+      get: async (k) => m.get(k),
+      put: async (k, v) => void m.set(k, v),
+      deleteAll: async () => void m.clear(),
+      setAlarm: async function (t) { this.alarm = t; },
+      _map: m,
+    };
+  };
+  return {
+    instances,
+    idFromName: (name) => name,
+    get(id) {
+      if (!instances.has(id)) instances.set(id, new SessionStore({ storage: makeStorage() }));
+      const obj = instances.get(id);
+      return { fetch: (url, init) => obj.fetch(new Request(url, init)) };
+    },
+  };
+}
+
+// KV that serves cached (stale) values for keys it has already read, like the edge cache.
+function staleKv() {
+  const data = new Map(), cache = new Map();
+  return {
+    get: async (k) => (cache.has(k) ? cache.get(k) : (cache.set(k, data.get(k) ?? null), data.get(k) ?? null)),
+    put: async (k, v) => void data.set(k, v),
+    delete: async (k) => void data.delete(k),
+  };
+}
+
+async function redirectCookieFlow(storeEnv) {
+  const s = newSession();
+  const up = mockUpstream({
+    "https://a.example/page": new Response("<p>hi</p>", { headers: { "content-type": "text/html" } }),
+    "https://a.example/set": new Response(null, { status: 302, headers: { location: "/check", "set-cookie": "demo=ok; Path=/" } }),
+    "https://a.example/check": (u, init) => new Response(new Headers(init.headers).get("cookie") || "none"),
+  });
+  const e = { ...env, ...storeEnv };
+  await handle(req(s.p("https://a.example/page"), { headers: { cookie: s.cookie } }), e, {}, up); // warms any read cache
+  await handle(req(s.p("https://a.example/set"), { headers: { cookie: s.cookie } }), e, {}, up);
+  const r = await handle(req(s.p("https://a.example/check"), { headers: { cookie: s.cookie } }), e, {}, up);
+  return r.text();
+}
+
+test("stale KV reproduces the lost-cookie-after-redirect bug (documents why DO is used)", async () => {
+  assert.equal(await redirectCookieFlow({ SESSIONS: staleKv() }), "none");
+});
+
+test("Durable Object store keeps cookies set on a redirect for the next request", async () => {
+  const ns = mockDurableNamespace();
+  assert.equal(await redirectCookieFlow({ SESSION_DO: ns, SESSIONS: staleKv() }), "demo=ok");
+  const [obj] = ns.instances.values();
+  assert.ok(obj.storage.alarm > Date.now(), "TTL alarm scheduled");
+});
+
+test("Durable Object store: clear deletes the jar; alarm expires it", async () => {
+  const ns = mockDurableNamespace();
+  const stub = ns.get("x");
+  await stub.fetch("https://session.internal/jar?ttl=60", { method: "PUT", body: '{"cookies":[]}' });
+  assert.equal((await stub.fetch("https://session.internal/jar", { method: "GET" })).status, 200);
+  await ns.instances.get("x").alarm();
+  assert.equal((await stub.fetch("https://session.internal/jar", { method: "GET" })).status, 404);
+});

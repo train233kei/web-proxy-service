@@ -126,7 +126,7 @@ export async function handle(request, env = {}, ctx = {}, deps = {}) {
     }
 
     if (path === "/api/health") {
-      return json({ ok: true, version: VERSION, kv: Boolean(env.SESSIONS), websocket: cfg.enableWebSocket, allowlist: cfg.allowedHosts.length > 0 }, 200, corsHeaders(request, cfg));
+      return json({ ok: true, version: VERSION, store: env.SESSION_DO ? "durable_object" : env.SESSIONS ? "kv" : "memory", websocket: cfg.enableWebSocket, allowlist: cfg.allowedHosts.length > 0 }, 200, corsHeaders(request, cfg));
     }
 
     if (path === "/api/resolve") {
@@ -237,6 +237,8 @@ export async function handle(request, env = {}, ctx = {}, deps = {}) {
     return errorResponse(err, request, cfg);
   }
 }
+
+export { SessionStore } from "./sessiondo.js";
 
 export default {
   fetch: (request, env, ctx) => handle(request, env, ctx),
