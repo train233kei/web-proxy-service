@@ -3,6 +3,9 @@ main = "src/index.js"
 compatibility_date = "2025-09-01"
 workers_dev = true
 
+# Required secret (not stored here):  npx wrangler secret put PROXY_SECRET
+# Random 32+ byte value used to derive per-session keys for opaque proxy URL tokens.
+
 [vars]
 # Render frontend URL (used for CORS on /api/* and redirects from "/")
 FRONTEND_URL = ""

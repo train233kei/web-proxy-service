@@ -1,6 +1,9 @@
 // Session management: an opaque random session id in an HttpOnly cookie on the proxy origin,
 // with the per-session cookie jar persisted to Workers KV (in-memory fallback for dev/tests).
 import { createJar, purgeExpired } from "./cookies.js";
+import { deriveSessionKey, pxCreateCodec, toHex } from "./token.js";
+
+const DEV_SECRET = "insecure-dev-secret-change-me";
 
 export const SESSION_COOKIE = "__pxs";
 const memoryStore = new Map();
@@ -23,17 +26,23 @@ export function readSessionId(request) {
   return null;
 }
 
+// SameSite=None so the session survives the cross-site top-level POST from the frontend to /go.
+// CSRF is mitigated because every proxy URL carries a token bound to this session's key,
+// and state-changing endpoints check the Origin header.
 export function sessionCookieHeader(id, ttl, secure = true) {
-  return `${SESSION_COOKIE}=${id}; Path=/; Max-Age=${ttl}; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
+  return `${SESSION_COOKIE}=${id}; Path=/; Max-Age=${ttl}; HttpOnly; ${secure ? "SameSite=None; Secure" : "SameSite=Lax"}`;
 }
 
 export function clearSessionCookieHeader(secure = true) {
-  return `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
+  return `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; ${secure ? "SameSite=None; Secure" : "SameSite=Lax"}`;
 }
 
 export class Session {
-  constructor(id, jar, store, ttl, isNew) {
+  constructor(id, jar, store, ttl, isNew, secret = DEV_SECRET) {
     this.id = id;
+    const key = deriveSessionKey(secret, id);
+    this.keyHex = toHex(key);
+    this.codec = pxCreateCodec(key);
     this.jar = jar;
     this.store = store;
     this.ttl = ttl;
@@ -41,8 +50,14 @@ export class Session {
     this.dirty = false;
   }
 
+  /** Proxy context used by URL rewriting: origin + per-session codec. */
+  px(origin) {
+    return { origin, codec: this.codec, keyHex: this.keyHex };
+  }
+
   static async load(request, env, ttl) {
     const store = env.SESSIONS || null;
+    const secret = env.PROXY_SECRET || DEV_SECRET;
     let id = readSessionId(request);
     let jar = null;
     if (id) {
@@ -57,11 +72,11 @@ export class Session {
     if (!id) id = randomId();
     if (!jar || !Array.isArray(jar.cookies)) jar = createJar();
     if (purgeExpired(jar)) {
-      const s = new Session(id, jar, store, ttl, isNew);
+      const s = new Session(id, jar, store, ttl, isNew, secret);
       s.dirty = true;
       return s;
     }
-    return new Session(id, jar, store, ttl, isNew);
+    return new Session(id, jar, store, ttl, isNew, secret);
   }
 
   /** Persist the jar. Never throws: a failed write (e.g. KV per-key rate limit) must not break the response. */

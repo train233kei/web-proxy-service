@@ -1,12 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { handle, normalizeInput } from "../src/index.js";
-import { encodeTarget } from "../src/urlcodec.js";
 import { CLIENT_JS } from "../src/client.js";
+import { pxCreateCodec, deriveSessionKey } from "../src/token.js";
 
 const O = "https://px.test";
-const env = { DNS_CHECK: "false", RATE_LIMIT_PER_MINUTE: "0" };
-const p = (u) => `${O}/p/${encodeTarget(u)}`;
+const SECRET = "test-secret";
+const env = { DNS_CHECK: "false", RATE_LIMIT_PER_MINUTE: "0", PROXY_SECRET: SECRET };
+
+// Each test uses its own session id so the in-memory jar is isolated.
+let sidCounter = 0;
+function newSession() {
+  const sid = (++sidCounter).toString(16).padStart(48, "0");
+  const codec = pxCreateCodec(deriveSessionKey(SECRET, sid));
+  return { sid, cookie: `__pxs=${sid}`, p: (u) => `${O}/p/${codec.encode(u)}`, ws: (u) => `${O}/ws/${codec.encode(u)}`, codec };
+}
 
 function mockUpstream(routes) {
   const calls = [];
@@ -21,6 +29,7 @@ function mockUpstream(routes) {
 
 const req = (url, init = {}) => new Request(url, init);
 const sessionCookie = (res) => (res.headers.get("set-cookie") || "").match(/__pxs=([a-f0-9]+)/)?.[1];
+const form = (obj) => ({ method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(obj).toString() });
 
 test("normalizeInput", () => {
   assert.equal(normalizeInput("example.com").href, "https://example.com/");
@@ -28,19 +37,57 @@ test("normalizeInput", () => {
   assert.ok(normalizeInput("hello world").href.startsWith("https://duckduckgo.com/html/?q=hello%20world"));
 });
 
-test("/go redirects into the proxy", async () => {
-  const res = await handle(req(`${O}/go?url=example.com/path`), env);
-  assert.equal(res.status, 302);
-  assert.equal(res.headers.get("location"), p("https://example.com/path"));
+test("POST /go redirects to an opaque, session-bound token URL", async () => {
+  const res = await handle(req(`${O}/go`, form({ url: "secret-site.example/path?x=1" })), env);
+  assert.equal(res.status, 303);
+  const loc = res.headers.get("location");
+  assert.ok(loc.startsWith(`${O}/p/`));
+  assert.ok(!loc.includes("secret-site"), "destination must not appear in the URL");
+  assert.ok(!loc.includes("?"), "no query string");
+  const sid = sessionCookie(res);
+  assert.ok(sid);
+  assert.match(res.headers.get("set-cookie"), /SameSite=None; Secure/);
+  const codec = pxCreateCodec(deriveSessionKey(SECRET, sid));
+  assert.equal(codec.decode(loc.slice(`${O}/p/`.length)), "https://secret-site.example/path?x=1");
 });
 
-test("/go blocks SSRF targets", async () => {
-  const res = await handle(req(`${O}/go?url=http://169.254.169.254/`), env);
+test("POST /go reuses the existing session", async () => {
+  const s = newSession();
+  const res = await handle(req(`${O}/go`, { ...form({ url: "example.com" }), headers: { "content-type": "application/x-www-form-urlencoded", cookie: s.cookie } }), env);
+  assert.equal(res.headers.get("location"), s.p("https://example.com/"));
+  assert.equal(res.headers.get("set-cookie"), null);
+});
+
+test("GET /go with the destination in the query string is rejected", async () => {
+  const res = await handle(req(`${O}/go?url=example.com`), env);
+  assert.equal(res.status, 405);
+});
+
+test("POST /go blocks SSRF targets", async () => {
+  const res = await handle(req(`${O}/go`, form({ url: "http://169.254.169.254/" })), env);
   assert.equal(res.status, 403);
   assert.equal((await res.json()).error.code, "private_address");
 });
 
-test("HTML is proxied, rewritten, sanitised; cookies persisted across requests", async () => {
+test("/api/resolve accepts JSON POST only and returns no proxy URL", async () => {
+  const e = { ...env, FRONTEND_URL: "https://front.example" };
+  const ok = await handle(req(`${O}/api/resolve`, { method: "POST", headers: { "content-type": "application/json", origin: "https://front.example" }, body: JSON.stringify({ url: "example.com" }) }), e);
+  assert.deepEqual(await ok.json(), { ok: true, target: "https://example.com/" });
+  assert.equal(ok.headers.get("access-control-allow-origin"), "https://front.example");
+  assert.equal((await handle(req(`${O}/api/resolve?url=example.com`), e)).status, 405);
+});
+
+test("tokens from another session or plain base64 URLs are rejected", async () => {
+  const a = newSession(), b = newSession();
+  const r1 = await handle(req(a.p("https://site.example/"), { headers: { cookie: b.cookie } }), env);
+  assert.equal(r1.status, 400);
+  assert.equal((await r1.json()).error.code, "invalid_token");
+  const legacy = `${O}/p/${Buffer.from("https://site.example/").toString("base64url")}`;
+  assert.equal((await handle(req(legacy, { headers: { cookie: a.cookie } }), env)).status, 400);
+});
+
+test("HTML is proxied, rewritten with tokens, sanitised; cookies persisted", async () => {
+  const s = newSession();
   const up = mockUpstream({
     "https://site.example/": () =>
       new Response(`<html><head><title>t</title></head><body><a href="/a">a</a><img src="i.png"></body></html>`, {
@@ -54,64 +101,66 @@ test("HTML is proxied, rewritten, sanitised; cookies persisted across requests",
       }),
     "https://site.example/a": () => new Response("ok", { headers: { "content-type": "text/plain" } }),
   });
-  const r1 = await handle(req(p("https://site.example/"), { headers: { accept: "text/html", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" } }), env, {}, up);
+  const r1 = await handle(req(s.p("https://site.example/"), { headers: { cookie: s.cookie, accept: "text/html", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" } }), env, {}, up);
   assert.equal(r1.status, 200);
   const body = await r1.text();
-  assert.ok(body.includes(`href="${p("https://site.example/a")}"`));
-  assert.ok(body.includes(`src="${p("https://site.example/i.png")}"`));
+  assert.ok(body.includes(`href="${s.p("https://site.example/a")}"`));
+  assert.ok(body.includes(`src="${s.p("https://site.example/i.png")}"`));
+  assert.ok(!/href="[^"]*site\.example/.test(body), "no plain destination in rewritten links");
   assert.ok(body.includes("/__px/client.js"));
-  assert.ok(body.includes('"name":"pref"'), "non-HttpOnly cookie exposed to client");
-  assert.ok(!body.includes('"name":"sid"'), "HttpOnly cookie hidden from client");
+  assert.ok(body.includes('"name":"pref"'));
+  assert.ok(!body.includes('"name":"sid"'));
   assert.equal(r1.headers.get("content-security-policy"), null);
   assert.equal(r1.headers.get("x-frame-options"), null);
-  const sc = r1.headers.get("set-cookie");
-  assert.ok(!sc.includes("sid=xyz"), "upstream cookies are not leaked to the browser");
-  const sid = sessionCookie(r1);
-  assert.ok(sid);
+  assert.equal(r1.headers.get("x-proxy-target"), null, "target is not leaked in headers");
+  assert.equal(r1.headers.get("set-cookie"), null, "upstream cookies are not leaked to the browser");
 
-  const r2 = await handle(req(p("https://site.example/a"), { headers: { cookie: `__pxs=${sid}`, referer: p("https://site.example/") } }), env, {}, up);
+  const r2 = await handle(req(s.p("https://site.example/a"), { headers: { cookie: s.cookie, referer: s.p("https://site.example/") } }), env, {}, up);
   assert.equal(await r2.text(), "ok");
   const sent = up.calls[1].headers;
   assert.equal(sent.get("cookie"), "sid=xyz; pref=dark");
   assert.equal(sent.get("referer"), "https://site.example/");
-  assert.equal(r2.headers.get("set-cookie"), null, "existing session not reissued");
 
-  const s = await handle(req(`${O}/__px/session`, { headers: { cookie: `__pxs=${sid}` } }), env);
-  const info = await s.json();
+  const info = await (await handle(req(`${O}/__px/session`, { headers: { cookie: s.cookie } }), env)).json();
   assert.deepEqual(info.cookies.map((c) => c.name).sort(), ["pref", "sid"]);
 });
 
-test("redirects are passed to the browser with rewritten Location", async () => {
+test("redirects are passed to the browser with a token Location", async () => {
+  const s = newSession();
   const up = mockUpstream({ "https://site.example/old": () => new Response(null, { status: 301, headers: { location: "/new?x=1" } }) });
-  const r = await handle(req(p("https://site.example/old")), env, {}, up);
+  const r = await handle(req(s.p("https://site.example/old"), { headers: { cookie: s.cookie } }), env, {}, up);
   assert.equal(r.status, 301);
-  assert.equal(r.headers.get("location"), p("https://site.example/new?x=1"));
+  assert.equal(r.headers.get("location"), s.p("https://site.example/new?x=1"));
+  assert.ok(!r.headers.get("location").includes("site.example"));
   assert.equal(up.calls[0].init.redirect, "manual");
 });
 
 test("redirects to private addresses are blocked", async () => {
+  const s = newSession();
   const up = mockUpstream({ "https://site.example/r": () => new Response(null, { status: 302, headers: { location: "http://127.0.0.1/admin" } }) });
-  const r = await handle(req(p("https://site.example/r")), env, {}, up);
+  const r = await handle(req(s.p("https://site.example/r"), { headers: { cookie: s.cookie } }), env, {}, up);
   assert.equal(r.status, 403);
   assert.equal((await r.json()).error.code, "redirect_blocked");
 });
 
-test("direct SSRF via /p/ is blocked and returns HTML error page for navigations", async () => {
-  const r = await handle(req(p("http://10.0.0.5/"), { headers: { accept: "text/html" } }), env);
+test("direct SSRF via a valid token is blocked and returns HTML error page for navigations", async () => {
+  const s = newSession();
+  const r = await handle(req(s.p("http://10.0.0.5/"), { headers: { cookie: s.cookie, accept: "text/html" } }), env);
   assert.equal(r.status, 403);
   assert.match(r.headers.get("content-type"), /text\/html/);
   assert.match(await r.text(), /private_address/);
 });
 
 test("fetch/XHR style POST forwards body and rewrites Origin/Referer", async () => {
+  const s = newSession();
   const up = mockUpstream({
     "https://api.example/data": async (u, init) => new Response(JSON.stringify({ got: new TextDecoder().decode(init.body) }), { headers: { "content-type": "application/json", "access-control-allow-origin": "*" } }),
   });
   const r = await handle(
-    req(p("https://api.example/data"), {
+    req(s.p("https://api.example/data"), {
       method: "POST",
       body: JSON.stringify({ a: 1 }),
-      headers: { "content-type": "application/json", origin: O, referer: p("https://site.example/page"), "x-requested-with": "XMLHttpRequest" },
+      headers: { cookie: s.cookie, "content-type": "application/json", origin: O, referer: s.p("https://site.example/page"), "x-requested-with": "XMLHttpRequest" },
     }),
     env, {}, up
   );
@@ -124,89 +173,102 @@ test("fetch/XHR style POST forwards body and rewrites Origin/Referer", async () 
 });
 
 test("cross-site subresource requests do not send SameSite=Lax cookies", async () => {
+  const s = newSession();
   const up = mockUpstream({
     "https://b.example/set": () => new Response("x", { headers: [["set-cookie", "lax=1; SameSite=Lax"], ["set-cookie", "none=1; SameSite=None; Secure"]] }),
     "https://b.example/img": () => new Response("img", { headers: { "content-type": "image/png" } }),
   });
-  const r1 = await handle(req(p("https://b.example/set")), env, {}, up);
-  const sid = sessionCookie(r1);
-  await handle(req(p("https://b.example/img"), { headers: { cookie: `__pxs=${sid}`, referer: p("https://a.example/"), "sec-fetch-mode": "no-cors", "sec-fetch-dest": "image" } }), env, {}, up);
+  await handle(req(s.p("https://b.example/set"), { headers: { cookie: s.cookie } }), env, {}, up);
+  await handle(req(s.p("https://b.example/img"), { headers: { cookie: s.cookie, referer: s.p("https://a.example/"), "sec-fetch-mode": "no-cors", "sec-fetch-dest": "image" } }), env, {}, up);
   assert.equal(up.calls[1].headers.get("cookie"), "none=1");
 });
 
 test("CSS responses are rewritten; binary responses streamed", async () => {
+  const s = newSession();
   const up = mockUpstream({
     "https://site.example/s.css": () => new Response("a{background:url(x.png)}", { headers: { "content-type": "text/css" } }),
     "https://site.example/x.png": () => new Response(new Uint8Array([137, 80, 78, 71]), { headers: { "content-type": "image/png" } }),
   });
-  const css = await (await handle(req(p("https://site.example/s.css")), env, {}, up)).text();
-  assert.equal(css, `a{background:url(${p("https://site.example/x.png")})}`);
-  const img = new Uint8Array(await (await handle(req(p("https://site.example/x.png")), env, {}, up)).arrayBuffer());
+  const css = await (await handle(req(s.p("https://site.example/s.css"), { headers: { cookie: s.cookie } }), env, {}, up)).text();
+  assert.equal(css, `a{background:url(${s.p("https://site.example/x.png")})}`);
+  const img = new Uint8Array(await (await handle(req(s.p("https://site.example/x.png"), { headers: { cookie: s.cookie } }), env, {}, up)).arrayBuffer());
   assert.deepEqual([...img], [137, 80, 78, 71]);
 });
 
 test("upstream failure returns 502 JSON", async () => {
-  const up = mockUpstream({});
-  const r = await handle(req(p("https://down.example/")), env, {}, up);
+  const s = newSession();
+  const r = await handle(req(s.p("https://down.example/"), { headers: { cookie: s.cookie } }), env, {}, mockUpstream({}));
   assert.equal(r.status, 502);
   assert.equal((await r.json()).error.code, "upstream_unreachable");
 });
 
 test("referer fallback for unproxied absolute paths", async () => {
-  const r = await handle(req(`${O}/login?x=1`, { headers: { referer: p("https://site.example/dir/page") } }), env);
+  const s = newSession();
+  const r = await handle(req(`${O}/login?x=1`, { headers: { cookie: s.cookie, referer: s.p("https://site.example/dir/page") } }), env);
   assert.equal(r.status, 307);
-  assert.equal(r.headers.get("location"), p("https://site.example/login?x=1"));
+  assert.equal(r.headers.get("location"), s.p("https://site.example/login?x=1"));
 });
 
-test("script cookies via /__px/cookie are stored but cannot be HttpOnly", async () => {
-  const r1 = await handle(req(`${O}/__px/cookie`, { method: "POST", body: JSON.stringify({ url: "https://site.example/", cookie: "js=1; path=/" }) }), env);
-  assert.equal(r1.status, 200);
-  const sid = sessionCookie(r1);
-  const r2 = await handle(req(`${O}/__px/cookie`, { method: "POST", headers: { cookie: `__pxs=${sid}` }, body: JSON.stringify({ url: "https://site.example/", cookie: "h=1; HttpOnly" }) }), env);
-  assert.equal(r2.status, 400);
+test("script cookies via /__px/cookie: same-origin only, never HttpOnly", async () => {
+  const s = newSession();
+  const post = (cookie, origin = O) => req(`${O}/__px/cookie`, { method: "POST", headers: { cookie: s.cookie, origin, "content-type": "application/json" }, body: JSON.stringify({ url: "https://site.example/", cookie }) });
+  assert.equal((await handle(post("js=1; path=/"), env)).status, 200);
+  assert.equal((await handle(post("h=1; HttpOnly"), env)).status, 400);
+  assert.equal((await handle(post("evil=1", "https://attacker.example"), env)).status, 403);
   const up = mockUpstream({ "*": () => new Response("ok") });
-  await handle(req(p("https://site.example/"), { headers: { cookie: `__pxs=${sid}` } }), env, {}, up);
+  await handle(req(s.p("https://site.example/"), { headers: { cookie: s.cookie } }), env, {}, up);
   assert.equal(up.calls[0].headers.get("cookie"), "js=1");
 });
 
-test("session clear", async () => {
-  const r = await handle(req(`${O}/__px/clear`), { ...env, FRONTEND_URL: "https://front.example" });
-  assert.equal(r.status, 302);
+test("session clear: POST only with allowed Origin", async () => {
+  const e = { ...env, FRONTEND_URL: "https://front.example" };
+  assert.equal((await handle(req(`${O}/__px/clear`), e)).status, 405);
+  assert.equal((await handle(req(`${O}/__px/clear`, { method: "POST", headers: { origin: "https://attacker.example" } }), e)).status, 403);
+  const r = await handle(req(`${O}/__px/clear`, { method: "POST", headers: { origin: "https://front.example" } }), e);
+  assert.equal(r.status, 303);
   assert.match(r.headers.get("set-cookie"), /Max-Age=0/);
 });
 
 test("WebSocket endpoint requires upgrade and validates target", async () => {
-  const r = await handle(req(`${O}/ws/${encodeTarget("wss://echo.example/")}`), env);
+  const s = newSession();
+  const r = await handle(req(s.ws("wss://echo.example/"), { headers: { cookie: s.cookie } }), env);
   assert.equal(r.status, 426);
-  const r2 = await handle(req(`${O}/ws/${encodeTarget("ws://127.0.0.1/")}`, { headers: { upgrade: "websocket" } }), env);
+  const r2 = await handle(req(s.ws("ws://127.0.0.1/"), { headers: { cookie: s.cookie, upgrade: "websocket" } }), env);
   assert.equal(r2.status, 403);
 });
 
 test("blocked methods and health/CORS", async () => {
-  // Request constructor in Node forbids CONNECT/TRACE, so test via handle-level check with a stub.
-  const fake = { method: "TRACE", url: p("https://site.example/"), headers: new Headers() };
-  const r = await handle(fake, env);
-  assert.equal(r.status, 405);
+  const s = newSession();
+  const fake = { method: "TRACE", url: s.p("https://site.example/"), headers: new Headers({ cookie: s.cookie }) };
+  assert.equal((await handle(fake, env)).status, 405);
   const h = await handle(req(`${O}/api/health`, { headers: { origin: "https://front.example" } }), { ...env, FRONTEND_URL: "https://front.example" });
   assert.equal(h.headers.get("access-control-allow-origin"), "https://front.example");
   assert.equal((await h.json()).ok, true);
 });
 
 test("rate limiting", async () => {
-  const e = { DNS_CHECK: "false", RATE_LIMIT_PER_MINUTE: "2" };
+  const e = { ...env, RATE_LIMIT_PER_MINUTE: "2" };
   const mk = () => req(`${O}/api/health`, { headers: { "cf-connecting-ip": "203.0.113.77" } });
   await handle(mk(), e); await handle(mk(), e);
   assert.equal((await handle(mk(), e)).status, 429);
 });
 
-test("client runtime is syntactically valid JS", () => {
-  assert.doesNotThrow(() => new Function(CLIENT_JS));
-});
-
 test("a failing KV write does not break the proxied response", async () => {
-  const brokenKv = { get: async () => null, put: async () => { throw new Error("KV PUT failed: 429 Too Many Requests"); }, delete: async () => {} };
+  const s = newSession();
+  const brokenKv = { get: async () => null, put: async () => { throw new Error("KV PUT failed: 429"); }, delete: async () => {} };
   const up = mockUpstream({ "*": () => new Response("img", { headers: [["content-type", "image/png"], ["set-cookie", "a=1"]] }) });
-  const r = await handle(req(p("https://img.example/x.png")), { ...env, SESSIONS: brokenKv }, {}, up);
+  const r = await handle(req(s.p("https://img.example/x.png"), { headers: { cookie: s.cookie } }), { ...env, SESSIONS: brokenKv }, {}, up);
   assert.equal(r.status, 200);
   assert.equal(await r.text(), "img");
+});
+
+test("client runtime is valid JS, holds no key itself, and produces the same tokens as the Worker", () => {
+  assert.doesNotThrow(() => new Function(CLIENT_JS));
+  assert.ok(!/[a-f0-9]{64}/.test(CLIENT_JS), "no key material in the cached client script");
+  // Run the embedded codec the way the browser does.
+  const s = newSession();
+  const key = Buffer.from(deriveSessionKey(SECRET, s.sid)).toString("hex");
+  const src = CLIENT_JS.slice(CLIENT_JS.indexOf("function pxSha256"), CLIENT_JS.indexOf("var PX = window.__PX__"));
+  const browserCodec = new Function(src + "; return pxCreateCodec(pxHexDec(" + JSON.stringify(key) + "));")();
+  assert.equal(`${O}/p/${browserCodec.encode("https://site.example/a?b=1")}`, s.p("https://site.example/a?b=1"));
 });

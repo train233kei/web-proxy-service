@@ -68,6 +68,22 @@ h1{font-size:20px;margin:0 0 8px}code{background:#1e2230;padding:2px 6px;border-
   return json({ error: { status, code, message } }, status);
 }
 
+/** Read the "url" field from a JSON or form-encoded POST body. */
+async function readInput(request) {
+  const ct = (request.headers.get("content-type") || "").toLowerCase();
+  const len = Number(request.headers.get("content-length") || 0);
+  if (len > 16384) throw new ProxyError(413, "body_too_large", "Input too large");
+  if (ct.includes("application/json")) {
+    const body = await request.json().catch(() => ({}));
+    return body && body.url;
+  }
+  if (ct.includes("application/x-www-form-urlencoded") || ct.includes("multipart/form-data")) {
+    const form = await request.formData();
+    return form.get("url");
+  }
+  throw new ProxyError(415, "unsupported_media_type", "Send JSON or form data");
+}
+
 /** Normalise free-form user input into a URL (or a search query). */
 export function normalizeInput(input) {
   const s = String(input || "").trim();
@@ -106,7 +122,7 @@ export async function handle(request, env = {}, ctx = {}, deps = {}) {
 
     if (path === "/" || path === "") {
       if (cfg.frontendUrl) return Response.redirect(cfg.frontendUrl, 302);
-      return json({ service: "web-proxy-worker", version: VERSION, usage: "/go?url=https://example.com" });
+      return json({ service: "web-proxy-worker", version: VERSION, usage: "POST /go (form field: url)" });
     }
 
     if (path === "/api/health") {
@@ -114,10 +130,12 @@ export async function handle(request, env = {}, ctx = {}, deps = {}) {
     }
 
     if (path === "/api/resolve") {
-      // Validates input without fetching; used by the frontend for instant feedback.
-      const target = normalizeInput(url.searchParams.get("url"));
+      // Validates input without fetching. POST body only, so the destination never appears in a URL.
+      if (request.method !== "POST") throw new ProxyError(405, "method_not_allowed", "Use POST with a JSON body {\"url\": ...}");
+      const input = await readInput(request);
+      const target = normalizeInput(input);
       validateTarget(target, cfg, url.hostname);
-      return json({ ok: true, target: target.href, proxyUrl: proxify(target.href, url.origin) }, 200, corsHeaders(request, cfg));
+      return json({ ok: true, target: target.href }, 200, corsHeaders(request, cfg));
     }
 
     if (path === "/__px/client.js") {
@@ -127,12 +145,21 @@ export async function handle(request, env = {}, ctx = {}, deps = {}) {
     }
 
     if (path === "/go") {
-      const target = normalizeInput(url.searchParams.get("url"));
+      // Entry point from the frontend: a top-level form POST. The destination is only in the
+      // request body; the browser is redirected to an opaque, session-bound token URL.
+      if (request.method !== "POST") {
+        throw new ProxyError(405, "method_not_allowed", "宛先 URL をクエリに含める方式は廃止されました。フロントエンドのフォームから開いてください。");
+      }
+      const input = await readInput(request);
+      const target = normalizeInput(input);
       validateTarget(target, cfg, url.hostname);
-      return Response.redirect(proxify(target.href, url.origin), 302);
+      return await withSession(request, env, cfg, async (session) =>
+        new Response(null, { status: 303, headers: { location: proxify(target.href, session.px(url.origin)), "cache-control": "no-store", "referrer-policy": "no-referrer" } })
+      );
     }
 
     if (path === "/__px/cookie" && request.method === "POST") {
+      if (request.headers.get("origin") !== url.origin) throw new ProxyError(403, "bad_origin", "Cross-origin cookie writes are not allowed");
       return await withSession(request, env, cfg, async (session) => {
         const body = await request.json().catch(() => ({}));
         let target;
@@ -150,13 +177,17 @@ export async function handle(request, env = {}, ctx = {}, deps = {}) {
     }
 
     if (path === "/__px/clear") {
+      if (request.method !== "POST") throw new ProxyError(405, "method_not_allowed", "Use POST");
+      const reqOrigin = request.headers.get("origin");
+      const allowed = [url.origin, cfg.frontendUrl ? new URL(cfg.frontendUrl).origin : null].filter(Boolean);
+      if (reqOrigin && !allowed.includes(reqOrigin)) throw new ProxyError(403, "bad_origin", "Origin not allowed");
       const session = await Session.load(request, env, cfg.sessionTtl);
       await session.destroy();
       const secure = url.protocol === "https:";
       const headers = new Headers({ "set-cookie": clearSessionCookieHeader(secure), "cache-control": "no-store" });
       if (cfg.frontendUrl) {
         headers.set("location", cfg.frontendUrl + (cfg.frontendUrl.includes("?") ? "&" : "?") + "cleared=1");
-        return new Response(null, { status: 302, headers });
+        return new Response(null, { status: 303, headers });
       }
       return json({ ok: true, cleared: true }, 200, headers);
     }
@@ -188,11 +219,17 @@ export async function handle(request, env = {}, ctx = {}, deps = {}) {
 
     // Fallback: a page navigated to an absolute path like "/login" without going through the client patch.
     // Resolve it against the page the browser came from (Referer) and redirect into the proxy.
-    const ref = refererTarget(request, url.origin);
-    if (ref) {
-      const resolved = new URL(path + url.search, ref);
-      validateTarget(resolved, cfg, url.hostname);
-      return new Response(null, { status: 307, headers: { location: proxify(resolved.href, url.origin), "cache-control": "no-store" } });
+    if (request.headers.get("referer")) {
+      return await withSession(request, env, cfg, async (session) => {
+        let ref = null;
+        try {
+          ref = refererTarget(request, url.origin, session.codec);
+        } catch {}
+        if (!ref) throw new ProxyError(404, "not_found", "Not found");
+        const resolved = new URL(path + url.search, ref);
+        validateTarget(resolved, cfg, url.hostname);
+        return new Response(null, { status: 307, headers: { location: proxify(resolved.href, session.px(url.origin)), "cache-control": "no-store" } });
+      });
     }
     throw new ProxyError(404, "not_found", "Not found");
   } catch (err) {

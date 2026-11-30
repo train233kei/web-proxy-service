@@ -10,7 +10,7 @@ export async function proxyWebSocket(request, env, cfg, session, deps = {}) {
   }
   const fetchImpl = deps.fetch || fetch;
   const selfUrl = new URL(request.url);
-  const target = parseProxyRequest(request.url, WS_PREFIX);
+  const target = parseProxyRequest(request.url, session.codec, WS_PREFIX);
   if (!target) throw new ProxyError(400, "invalid_target", "Missing WebSocket target");
   validateTarget(target, cfg, selfUrl.hostname);
   if (cfg.dnsCheck) await checkDns(target.hostname, deps.dnsFetch || fetchImpl);

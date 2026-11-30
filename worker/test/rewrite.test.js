@@ -1,43 +1,69 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { rewriteUrl, rewriteSrcset, rewriteCss, rewriteHtmlString, rewriteLocation } from "../src/rewrite.js";
-import { encodeTarget, decodeTarget, parseProxyRequest, proxify } from "../src/urlcodec.js";
+import { parseProxyRequest, proxify } from "../src/urlcodec.js";
+import { pxCreateCodec, deriveSessionKey, toHex } from "../src/token.js";
 
 const O = "https://px.test";
 const B = "https://site.example/dir/page.html";
-const p = (u) => `${O}/p/${encodeTarget(u)}`;
+const KEY = deriveSessionKey("test-secret", "a".repeat(48));
+const codec = pxCreateCodec(KEY);
+const PX = { origin: O, codec, keyHex: toHex(KEY) };
+const p = (u) => `${O}/p/${codec.encode(u)}`;
 
-test("url codec roundtrip incl. unicode and GET form query override", () => {
+test("proxy URLs never contain the destination (plain, encoded or base64)", () => {
+  const u = "https://secret-destination.example/private/path?user=alice";
+  const out = proxify(u, PX);
+  const b64 = Buffer.from(u).toString("base64url");
+  assert.ok(!out.includes("secret-destination"));
+  assert.ok(!out.includes(encodeURIComponent(u)));
+  assert.ok(!out.includes(b64.slice(0, 12)));
+  assert.ok(!Buffer.from(out.split("/p/")[1], "base64url").toString("latin1").includes("secret"));
+});
+
+test("token roundtrip incl. unicode and GET form query override", () => {
   const u = "https://例え.jp/パス?q=日本語&x=1";
-  assert.equal(decodeTarget(encodeTarget(u)), u);
-  const t = parseProxyRequest(proxify("https://site.example/search?old=1", O) + "?q=new");
+  assert.equal(codec.decode(codec.encode(u)), u);
+  const t = parseProxyRequest(proxify("https://site.example/search?old=1", PX) + "?q=new", codec);
   assert.equal(t.href, "https://site.example/search?q=new");
-  assert.equal(proxify("https://a.example/x#frag", O), `${O}/p/${encodeTarget("https://a.example/x")}#frag`);
+  assert.equal(proxify("https://a.example/x#frag", PX), `${O}/p/${codec.encode("https://a.example/x")}#frag`);
+});
+
+test("tokens are deterministic per session, differ across sessions, and reject tampering", () => {
+  const other = pxCreateCodec(deriveSessionKey("test-secret", "b".repeat(48)));
+  const u = "https://site.example/";
+  assert.equal(codec.encode(u), codec.encode(u));
+  assert.notEqual(codec.encode(u), other.encode(u));
+  assert.throws(() => other.decode(codec.encode(u)));
+  const t = codec.encode(u);
+  const flipped = t.slice(0, -2) + (t.at(-2) === "A" ? "B" : "A") + t.at(-1);
+  assert.throws(() => codec.decode(flipped));
+  assert.throws(() => parseProxyRequest(`${O}/p/${Buffer.from(u).toString("base64url")}`, codec), (e) => e.code === "invalid_token");
 });
 
 test("relative and absolute URL rewriting", () => {
-  assert.equal(rewriteUrl("img/a.png", B, O), p("https://site.example/dir/img/a.png"));
-  assert.equal(rewriteUrl("/root.css", B, O), p("https://site.example/root.css"));
-  assert.equal(rewriteUrl("../up.js", B, O), p("https://site.example/up.js"));
-  assert.equal(rewriteUrl("//cdn.example/x.js", B, O), p("https://cdn.example/x.js"));
-  assert.equal(rewriteUrl("https://other.example/a?b=1", B, O), p("https://other.example/a?b=1"));
+  assert.equal(rewriteUrl("img/a.png", B, PX), p("https://site.example/dir/img/a.png"));
+  assert.equal(rewriteUrl("/root.css", B, PX), p("https://site.example/root.css"));
+  assert.equal(rewriteUrl("../up.js", B, PX), p("https://site.example/up.js"));
+  assert.equal(rewriteUrl("//cdn.example/x.js", B, PX), p("https://cdn.example/x.js"));
+  assert.equal(rewriteUrl("https://other.example/a?b=1", B, PX), p("https://other.example/a?b=1"));
 });
 
 test("special URLs are left untouched", () => {
   for (const u of ["#top", "data:image/png;base64,AAA", "javascript:void(0)", "mailto:a@b.c", "blob:https://x/1", ""]) {
-    assert.equal(rewriteUrl(u, B, O), u);
+    assert.equal(rewriteUrl(u, B, PX), u);
   }
   const already = p("https://site.example/");
-  assert.equal(rewriteUrl(already, B, O), already);
+  assert.equal(rewriteUrl(already, B, PX), already);
 });
 
 test("srcset", () => {
-  assert.equal(rewriteSrcset("a.png 1x, /b.png 2x", B, O), `${p("https://site.example/dir/a.png")} 1x, ${p("https://site.example/b.png")} 2x`);
+  assert.equal(rewriteSrcset("a.png 1x, /b.png 2x", B, PX), `${p("https://site.example/dir/a.png")} 1x, ${p("https://site.example/b.png")} 2x`);
 });
 
 test("CSS url() and @import", () => {
   const css = `@import "base.css"; .a{background:url(bg.png)} .b{background:url('/x.svg')} .c{background:url("data:image/png;base64,AA")}`;
-  const out = rewriteCss(css, B, O);
+  const out = rewriteCss(css, B, PX);
   assert.ok(out.includes(`@import "${p("https://site.example/dir/base.css")}"`));
   assert.ok(out.includes(`url(${p("https://site.example/dir/bg.png")})`));
   assert.ok(out.includes(`url('${p("https://site.example/x.svg")}')`));
@@ -53,7 +79,7 @@ test("HTML rewriting: attributes, base, style, meta refresh, CSP removal, client
 <body><a href="/about">About</a><a href='#x'>x</a><img src=logo.png srcset="a.png 1x, b.png 2x">
 <form action="/search" method="get"><input name="q"></form>
 <div style="background:url(/d.png)"></div><script src="https://js.example/app.js"></script></body></html>`;
-  const out = rewriteHtmlString(html, B, O);
+  const out = rewriteHtmlString(html, B, PX);
   assert.ok(!out.includes("<base"));
   assert.ok(!/Content-Security-Policy/i.test(out));
   assert.ok(!out.includes("integrity"));
@@ -72,19 +98,19 @@ test("HTML rewriting: attributes, base, style, meta refresh, CSP removal, client
 });
 
 test("bootstrap JSON cannot break out of script", () => {
-  const out = rewriteHtmlString("<head></head>", B, O, [{ name: "x", value: "</script><script>alert(1)</script>" }]);
+  const out = rewriteHtmlString("<head></head>", B, PX, [{ name: "x", value: "</script><script>alert(1)</script>" }]);
   assert.ok(!out.includes("</script><script>alert"));
 });
 
 test("Location header rewriting", () => {
-  assert.equal(rewriteLocation("/login?next=1", B, O), p("https://site.example/login?next=1"));
-  assert.equal(rewriteLocation("https://auth.example/", B, O), p("https://auth.example/"));
+  assert.equal(rewriteLocation("/login?next=1", B, PX), p("https://site.example/login?next=1"));
+  assert.equal(rewriteLocation("https://auth.example/", B, PX), p("https://auth.example/"));
 });
 
 test("HTML entities in attribute values are decoded before URL resolution", async () => {
   const { decodeEntities } = await import("../src/rewrite.js");
   assert.equal(decodeEntities("/w/load.php?lang=ja&amp;modules=a%7Cb&amp;only=styles"), "/w/load.php?lang=ja&modules=a%7Cb&only=styles");
   assert.equal(decodeEntities("&#x2F;a&#47;b&quot;&lt;&unknown;"), '/a/b"<&unknown;');
-  const out = rewriteHtmlString(`<link rel="stylesheet" href="/w/load.php?lang=ja&amp;only=styles">`, B, O);
+  const out = rewriteHtmlString(`<link rel="stylesheet" href="/w/load.php?lang=ja&amp;only=styles">`, B, PX);
   assert.ok(out.includes(p("https://site.example/w/load.php?lang=ja&only=styles")));
 });

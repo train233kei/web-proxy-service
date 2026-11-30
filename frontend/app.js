@@ -18,7 +18,7 @@
 
   $("proxy-base").textContent = PROXY || "(未設定)";
   $("session-view").href = PROXY + "/__px/session";
-  $("session-clear").href = PROXY + "/__px/clear";
+  $("clear-form").action = PROXY + "/__px/clear";
 
   // Input normalisation mirrors the Worker so the hint is accurate.
   function normalize(input) {
@@ -61,7 +61,23 @@
   }
   $("clear-history").addEventListener("click", function () { localStorage.removeItem(HISTORY_KEY); renderHistory(); });
 
-  // Navigation goes through the Worker's /go endpoint, which validates and redirects.
+  // Open the target through the Worker with a top-level form POST.
+  // The destination is only in the request body; the Worker answers with a redirect to an
+  // opaque session-bound token URL, so it never shows up in the address bar, history or logs.
+  function submitToProxy(target, newTab) {
+    var f = document.createElement("form");
+    f.method = "POST";
+    f.action = PROXY + "/go";
+    f.target = newTab ? "_blank" : "_self";
+    f.style.display = "none";
+    var i = document.createElement("input");
+    i.type = "hidden"; i.name = "url"; i.value = target;
+    f.appendChild(i);
+    document.body.appendChild(f);
+    f.submit();
+    setTimeout(function () { f.remove(); }, 0);
+  }
+
   async function go(raw) {
     showError("");
     var target = normalize(raw);
@@ -69,23 +85,25 @@
     var btn = document.querySelector(".primary");
     btn.disabled = true;
     try {
-      var res = await fetch(PROXY + "/api/resolve?url=" + encodeURIComponent(target), { mode: "cors" });
+      // Validate first (POST body, no URL in the query string) for instant feedback.
+      var res = await fetch(PROXY + "/api/resolve", {
+        method: "POST", mode: "cors", credentials: "omit",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: target })
+      });
       var data = await res.json().catch(function () { return {}; });
       if (!res.ok) {
         var msg = (data.error && data.error.message) || ("HTTP " + res.status);
         return showError("このURLは開けません: " + msg);
       }
-      saveHistory(data.target || target);
-      var dest = PROXY + "/go?url=" + encodeURIComponent(data.target || target);
-      if ($("new-tab").checked) window.open(dest, "_blank", "noopener");
-      else location.href = dest;
+      target = data.target || target;
     } catch (e) {
-      // Network/CORS failure: fall back to direct navigation (the Worker validates again).
-      saveHistory(target);
-      location.href = PROXY + "/go?url=" + encodeURIComponent(target);
+      // Validation endpoint unreachable: the Worker validates again on /go.
     } finally {
       btn.disabled = false;
     }
+    saveHistory(target);
+    submitToProxy(target, $("new-tab").checked);
   }
 
   $("go-form").addEventListener("submit", function (ev) { ev.preventDefault(); go($("url").value); });

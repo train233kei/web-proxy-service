@@ -56,13 +56,13 @@ const STRIP_RESPONSE_HEADERS = [
 const BLOCKED_METHODS = new Set(["CONNECT", "TRACE", "TRACK"]);
 
 /** Recover the real page URL from the Referer the browser sent to the proxy. */
-export function refererTarget(request, selfOrigin) {
+export function refererTarget(request, selfOrigin, codec) {
   const ref = request.headers.get("referer");
   if (!ref) return null;
   try {
     const r = new URL(ref);
     if (r.origin !== selfOrigin) return null;
-    return parseProxyRequest(r.href, PROXY_PREFIX);
+    return parseProxyRequest(r.href, codec, PROXY_PREFIX);
   } catch {
     return null;
   }
@@ -83,7 +83,8 @@ export async function proxyRequest(request, env, ctx, cfg, session, deps = {}) {
   const fetchImpl = deps.fetch || fetch;
   const selfUrl = new URL(request.url);
   const origin = selfUrl.origin;
-  const target = parseProxyRequest(request.url);
+  const px = session.px(origin);
+  const target = parseProxyRequest(request.url, session.codec);
   if (!target) throw new ProxyError(400, "invalid_target", "Missing target URL");
 
   const method = request.method.toUpperCase();
@@ -100,7 +101,7 @@ export async function proxyRequest(request, env, ctx, cfg, session, deps = {}) {
   }
   if (!headers.has("user-agent")) headers.set("user-agent", "Mozilla/5.0 (compatible; WebProxy/1.0)");
 
-  const refTarget = refererTarget(request, origin);
+  const refTarget = refererTarget(request, origin, session.codec);
   if (refTarget) headers.set("referer", refTarget.href);
   if (request.headers.has("origin")) {
     headers.set("origin", refTarget ? refTarget.origin : target.origin);
@@ -143,7 +144,6 @@ export async function proxyRequest(request, env, ctx, cfg, session, deps = {}) {
   const out = new Headers(upstream.headers);
   for (const h of STRIP_RESPONSE_HEADERS) out.delete(h);
   out.set("referrer-policy", "same-origin");
-  out.set("x-proxy-target", target.href);
   out.set("x-content-type-options", "nosniff");
 
   // Redirects: rewrite Location so the browser follows through the proxy.
@@ -157,11 +157,11 @@ export async function proxyRequest(request, env, ctx, cfg, session, deps = {}) {
       if (e instanceof ProxyError) throw new ProxyError(e.status, "redirect_blocked", `Redirect blocked: ${e.message}`);
       throw new ProxyError(502, "bad_redirect", "Upstream sent an invalid redirect");
     }
-    out.set("location", rewriteLocation(next.href, target.href, origin));
+    out.set("location", rewriteLocation(next.href, target.href, px));
     out.delete("content-length");
     return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: out });
   }
-  if (upstream.headers.has("refresh")) out.set("refresh", rewriteMetaRefresh(upstream.headers.get("refresh"), target.href, origin));
+  if (upstream.headers.has("refresh")) out.set("refresh", rewriteMetaRefresh(upstream.headers.get("refresh"), target.href, px));
 
   const ctype = (upstream.headers.get("content-type") || "").toLowerCase();
   const nullBody = method === "HEAD" || [101, 204, 205, 304].includes(upstream.status);
@@ -175,17 +175,17 @@ export async function proxyRequest(request, env, ctx, cfg, session, deps = {}) {
     out.set("cache-control", "private, no-store");
     const base = new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: out });
     if (typeof HTMLRewriter !== "undefined" && !deps.forceStringRewrite) {
-      return rewriteHtmlStream(base, target.href, origin, scriptCookies);
+      return rewriteHtmlStream(base, target.href, px, scriptCookies);
     }
     const html = await readLimited(base, cfg.maxRewriteBytes);
-    return new Response(rewriteHtmlString(html, target.href, origin, scriptCookies), { status: upstream.status, headers: out });
+    return new Response(rewriteHtmlString(html, target.href, px, scriptCookies), { status: upstream.status, headers: out });
   }
 
   if (ctype.includes("text/css")) {
     out.delete("content-length");
     out.delete("content-encoding");
     const css = await readLimited(upstream, cfg.maxRewriteBytes);
-    return new Response(rewriteCss(css, target.href, origin), { status: upstream.status, statusText: upstream.statusText, headers: out });
+    return new Response(rewriteCss(css, target.href, px), { status: upstream.status, statusText: upstream.statusText, headers: out });
   }
 
   // JS, images, fonts, JSON, media: stream through unchanged.

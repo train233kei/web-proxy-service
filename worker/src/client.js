@@ -1,6 +1,12 @@
 // Browser-side runtime injected into proxied HTML pages.
 // Exported as a string so the Worker can serve it at /__px/client.js.
+// The token codec (token.js) is embedded so dynamically created URLs are encrypted in the
+// browser with the per-session key; destinations never appear in URLs.
+import { CODEC_SOURCE } from "./token.js";
+
 export const CLIENT_JS = String.raw`(function () {
+  "use strict";
+  ${CODEC_SOURCE}
   "use strict";
   var PX = window.__PX__;
   if (!PX || window.__PX_INSTALLED__) return;
@@ -9,19 +15,7 @@ export const CLIENT_JS = String.raw`(function () {
   var PREFIX = PX.prefix || "/p/";
   var BASE = PX.base;
   var SKIP = /^(data|blob|javascript|about|mailto|tel|sms):/i;
-
-  function b64url(s) {
-    var bytes = new TextEncoder().encode(s), bin = "";
-    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  }
-  function unb64url(s) {
-    s = s.replace(/-/g, "+").replace(/_/g, "/");
-    while (s.length % 4) s += "=";
-    var bin = atob(s), bytes = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new TextDecoder().decode(bytes);
-  }
+  var CODEC = pxCreateCodec(pxHexDec(PX.key));
   function isProxied(u) {
     return typeof u === "string" && (u.indexOf(PREFIX) === 0 || u.indexOf(ORIGIN + PREFIX) === 0 || u.indexOf(ORIGIN + "/ws/") === 0);
   }
@@ -41,17 +35,17 @@ export const CLIENT_JS = String.raw`(function () {
       if (abs.protocol === "http:") abs.protocol = "ws:";
       if (abs.protocol === "https:") abs.protocol = "wss:";
       var wsOrigin = ORIGIN.replace(/^http/, "ws");
-      return wsOrigin + "/ws/" + b64url(abs.href);
+      return wsOrigin + "/ws/" + CODEC.encode(abs.href);
     }
     if (abs.protocol !== "http:" && abs.protocol !== "https:") return input;
-    return ORIGIN + PREFIX + b64url(abs.href) + hash;
+    return ORIGIN + PREFIX + CODEC.encode(abs.href) + hash;
   }
   // Recover the real target URL from a proxied URL (for location-like APIs).
   function fromProxy(u) {
     try {
       var p = new URL(u, location.href);
       if (p.pathname.indexOf(PREFIX) !== 0) return u;
-      var t = new URL(unb64url(p.pathname.slice(PREFIX.length).split("/")[0]));
+      var t = new URL(CODEC.decode(p.pathname.slice(PREFIX.length).split("/")[0]));
       if (p.search) t.search = p.search;
       t.hash = p.hash;
       return t.href;

@@ -29,7 +29,8 @@
       <h1>Web を安全に中継する</h1>
       <p class="lead">URL または検索語を入力してください。通信は Cloudflare のエッジ経由で中継され、Cookie はサーバー側のセッションに隔離されます。</p>
 
-      <form id="go-form" class="search" autocomplete="off">
+      <!-- POST to the Worker: the destination travels only in the request body, never in a URL. -->
+      <form id="go-form" class="search" autocomplete="off" method="post">
         <svg class="search-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
         <input id="url" name="url" type="text" inputmode="url" spellcheck="false" placeholder="https://example.com または検索語" aria-label="URL" required>
         <button type="submit" class="primary">開く</button>
@@ -62,15 +63,16 @@
 
       <article class="card">
         <h2>セッション</h2>
-        <p class="muted">プロキシ先サイトの Cookie はブラウザに保存されず、Workers KV 上の Cookie Jar で管理されます。</p>
+        <p class="muted">プロキシ先サイトの Cookie はブラウザに保存されず、Workers KV 上の Cookie Jar で管理されます。中継 URL はセッション鍵で暗号化されたトークンで、宛先 URL は含まれません。</p>
         <div class="actions">
           <a class="btn" id="session-view" target="_blank" rel="noopener">Cookie 一覧</a>
-          <a class="btn danger" id="session-clear">セッションを破棄</a>
+          <form id="clear-form" method="post" class="inline-form"><button type="submit" class="btn danger">セッションを破棄</button></form>
         </div>
       </article>
     </section>
 
     <section class="features">
+      <div><strong>宛先を URL に出さない</strong><span>中継 URL はセッションごとに暗号化された不透明トークン</span></div>
       <div><strong>URL 書き換え</strong><span>HTML・CSS・リダイレクト先の相対/絶対 URL を自動変換</span></div>
       <div><strong>Fetch / XHR / WebSocket</strong><span>ページ内の動的通信もプロキシ経由に</span></div>
       <div><strong>SSRF 防御</strong><span>プライベート IP・メタデータ・DNS リバインドを遮断</span></div>
