@@ -91,3 +91,10 @@ test("site comparison", () => {
   assert.equal(isCrossSite("https://a.example.co.jp/", "https://b.other.co.jp/"), true);
   assert.equal(isCrossSite("http://example.com/", "https://example.com/"), true);
 });
+
+test("re-sending an identical cookie is not a change (avoids KV write storms)", () => {
+  const jar = createJar();
+  assert.equal(setCookiesFromResponse(jar, ["GeoIP=JP; Path=/; Secure; SameSite=None"], "https://upload.example.org/a.png", NOW), true);
+  assert.equal(setCookiesFromResponse(jar, ["GeoIP=JP; Path=/; Secure; SameSite=None"], "https://upload.example.org/b.png", NOW + 1000), false);
+  assert.equal(setCookiesFromResponse(jar, ["GeoIP=US; Path=/; Secure; SameSite=None"], "https://upload.example.org/c.png", NOW + 2000), true);
+});

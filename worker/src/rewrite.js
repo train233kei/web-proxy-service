@@ -91,13 +91,21 @@ export function clientBootstrap(targetUrl, origin, cookies = []) {
 function escapeAttr(v) {
   return String(v).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
 }
-function unescapeAttr(v) {
-  return String(v)
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x27;/g, "'")
-    .replace(/&amp;/g, "&");
+const NAMED_ENTITIES = { amp: "&", quot: '"', apos: "'", lt: "<", gt: ">", nbsp: "\u00a0" };
+/** Decode HTML character references in attribute values (HTMLRewriter returns raw values). */
+export function decodeEntities(v) {
+  if (v == null) return v;
+  return String(v).replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+    if (e[0] === "#") {
+      const cp = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    }
+    const n = NAMED_ENTITIES[e.toLowerCase()];
+    return n !== undefined ? n : m;
+  });
 }
+const unescapeAttr = decodeEntities;
+const attr = (el, name) => decodeEntities(el.getAttribute(name));
 
 /**
  * String-based HTML rewriting (fallback / tests). Not a full HTML parser, but handles
@@ -158,7 +166,7 @@ export function rewriteHtmlStream(response, targetUrl, origin, cookies = []) {
     .on("base[href]", {
       element(el) {
         try {
-          state.base = new URL(el.getAttribute("href"), targetUrl).href;
+          state.base = new URL(attr(el, "href"), targetUrl).href;
         } catch {}
         el.remove();
       },
@@ -175,12 +183,12 @@ export function rewriteHtmlStream(response, targetUrl, origin, cookies = []) {
       element(el) {
         const he = (el.getAttribute("http-equiv") || "").toLowerCase();
         if (he === "content-security-policy") el.remove();
-        else if (he === "refresh") el.setAttribute("content", rewriteMetaRefresh(el.getAttribute("content"), state.base, origin));
+        else if (he === "refresh") el.setAttribute("content", rewriteMetaRefresh(attr(el, "content"), state.base, origin));
       },
     })
     .on("[style]", {
       element(el) {
-        el.setAttribute("style", rewriteCss(el.getAttribute("style"), state.base, origin));
+        el.setAttribute("style", rewriteCss(attr(el, "style"), state.base, origin));
       },
     })
     .on("[integrity]", { element: (el) => el.removeAttribute("integrity") })
@@ -188,11 +196,11 @@ export function rewriteHtmlStream(response, targetUrl, origin, cookies = []) {
     .on("style", styleTextHandler(state, origin));
 
   for (const [tag, attrs] of Object.entries(URL_ATTRS)) {
-    for (const attr of attrs) {
-      const sel = `${tag}[${attr.replace(":", "\\:")}]`;
+    for (const name of attrs) {
+      const sel = `${tag}[${name.replace(":", "\\:")}]`;
       rw = rw.on(sel, {
         element(el) {
-          el.setAttribute(attr, rewriteUrl(el.getAttribute(attr), state.base, origin));
+          el.setAttribute(name, rewriteUrl(attr(el, name), state.base, origin));
         },
       });
     }
@@ -200,7 +208,7 @@ export function rewriteHtmlStream(response, targetUrl, origin, cookies = []) {
   for (const tag of SRCSET_TAGS) {
     rw = rw.on(`${tag}[srcset]`, {
       element(el) {
-        el.setAttribute("srcset", rewriteSrcset(el.getAttribute("srcset"), state.base, origin));
+        el.setAttribute("srcset", rewriteSrcset(attr(el, "srcset"), state.base, origin));
       },
     });
   }

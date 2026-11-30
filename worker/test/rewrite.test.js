@@ -80,3 +80,11 @@ test("Location header rewriting", () => {
   assert.equal(rewriteLocation("/login?next=1", B, O), p("https://site.example/login?next=1"));
   assert.equal(rewriteLocation("https://auth.example/", B, O), p("https://auth.example/"));
 });
+
+test("HTML entities in attribute values are decoded before URL resolution", async () => {
+  const { decodeEntities } = await import("../src/rewrite.js");
+  assert.equal(decodeEntities("/w/load.php?lang=ja&amp;modules=a%7Cb&amp;only=styles"), "/w/load.php?lang=ja&modules=a%7Cb&only=styles");
+  assert.equal(decodeEntities("&#x2F;a&#47;b&quot;&lt;&unknown;"), '/a/b"<&unknown;');
+  const out = rewriteHtmlString(`<link rel="stylesheet" href="/w/load.php?lang=ja&amp;only=styles">`, B, O);
+  assert.ok(out.includes(p("https://site.example/w/load.php?lang=ja&only=styles")));
+});

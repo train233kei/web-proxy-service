@@ -128,6 +128,9 @@ GitHub Actions を使う場合は、リポジトリ Secrets に `CLOUDFLARE_API_
 
 ## 既知の制約
 
+- Cookie Jar は Workers KV（結果整合性、同一キー書き込みは約1回/秒）に保存します。同一セッションで並行して異なる Cookie が大量に発行されると一部が失われる可能性があります。厳密な一貫性が必要な場合は Durable Objects への置き換えを推奨します（値が変わらない Cookie の再送では書き込みは発生しません）。
+
 - `location.href = "/path"` のような直接代入は JS からフックできないため、Referer を用いたフォールバックリダイレクトで処理します。
 - Service Worker、`<iframe srcdoc>` 内の動的コード、WebAssembly 内の通信は書き換え対象外です。
+- 一部サイト（例: Hacker News は HTTP 419 を返す）は Cloudflare Workers からのアクセス自体を拒否します。
 - reCAPTCHA や厳格なボット対策のあるサイト、DRM 動画は動作しない場合があります。

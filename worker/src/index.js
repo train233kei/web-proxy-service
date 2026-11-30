@@ -77,10 +77,12 @@ export function normalizeInput(input) {
   return new URL("https://duckduckgo.com/html/?q=" + encodeURIComponent(s));
 }
 
-async function withSession(request, env, cfg, fn) {
+async function withSession(request, env, cfg, fn, ctx = {}) {
   const session = await Session.load(request, env, cfg.sessionTtl);
   const res = await fn(session);
-  await session.save();
+  // Persist after responding when the runtime supports it; otherwise await (tests, dev).
+  if (session.dirty && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(session.save());
+  else await session.save();
   if (session.isNew && res.status !== 101) {
     const secure = new URL(request.url).protocol === "https:";
     const r = new Response(res.body, res);
@@ -177,11 +179,11 @@ export async function handle(request, env = {}, ctx = {}, deps = {}) {
     }
 
     if (path.startsWith(WS_PREFIX)) {
-      return await withSession(request, env, cfg, (session) => proxyWebSocket(request, env, cfg, session, deps));
+      return await withSession(request, env, cfg, (session) => proxyWebSocket(request, env, cfg, session, deps), ctx);
     }
 
     if (path.startsWith(PROXY_PREFIX)) {
-      return await withSession(request, env, cfg, (session) => proxyRequest(request, env, ctx, cfg, session, deps));
+      return await withSession(request, env, cfg, (session) => proxyRequest(request, env, ctx, cfg, session, deps), ctx);
     }
 
     // Fallback: a page navigated to an absolute path like "/login" without going through the client patch.

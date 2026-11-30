@@ -64,12 +64,19 @@ export class Session {
     return new Session(id, jar, store, ttl, isNew);
   }
 
+  /** Persist the jar. Never throws: a failed write (e.g. KV per-key rate limit) must not break the response. */
   async save() {
-    if (!this.dirty) return;
+    if (!this.dirty) return true;
     const raw = JSON.stringify(this.jar);
-    if (this.store) await this.store.put(`jar:${this.id}`, raw, { expirationTtl: Math.max(60, this.ttl) });
-    else memoryStore.set(this.id, raw);
-    this.dirty = false;
+    try {
+      if (this.store) await this.store.put(`jar:${this.id}`, raw, { expirationTtl: Math.max(60, this.ttl) });
+      else memoryStore.set(this.id, raw);
+      this.dirty = false;
+      return true;
+    } catch (e) {
+      console.warn("session save failed", e && e.message ? e.message : e);
+      return false;
+    }
   }
 
   async destroy() {

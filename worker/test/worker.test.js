@@ -202,3 +202,11 @@ test("rate limiting", async () => {
 test("client runtime is syntactically valid JS", () => {
   assert.doesNotThrow(() => new Function(CLIENT_JS));
 });
+
+test("a failing KV write does not break the proxied response", async () => {
+  const brokenKv = { get: async () => null, put: async () => { throw new Error("KV PUT failed: 429 Too Many Requests"); }, delete: async () => {} };
+  const up = mockUpstream({ "*": () => new Response("img", { headers: [["content-type", "image/png"], ["set-cookie", "a=1"]] }) });
+  const r = await handle(req(p("https://img.example/x.png")), { ...env, SESSIONS: brokenKv }, {}, up);
+  assert.equal(r.status, 200);
+  assert.equal(await r.text(), "img");
+});

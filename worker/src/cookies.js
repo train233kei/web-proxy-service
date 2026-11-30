@@ -124,8 +124,16 @@ function sameKey(a, b) {
 export function storeCookie(jar, cookie, now = Date.now(), { fromScript = false } = {}) {
   const idx = jar.cookies.findIndex((c) => sameKey(c, cookie));
   if (idx >= 0) {
+    const old = jar.cookies[idx];
     // Scripts cannot overwrite HttpOnly cookies.
-    if (fromScript && jar.cookies[idx].httpOnly) return false;
+    if (fromScript && old.httpOnly) return false;
+    // Identical cookie re-sent (common for analytics cookies): no change, avoids needless KV writes.
+    // Expiry drift under 60s is ignored as well.
+    if (
+      old.value === cookie.value && old.secure === cookie.secure && old.httpOnly === cookie.httpOnly &&
+      old.sameSite === cookie.sameSite && old.hostOnly === cookie.hostOnly &&
+      (old.expires === cookie.expires || (old.expires !== null && cookie.expires !== null && cookie.expires > now && Math.abs(old.expires - cookie.expires) < 60000))
+    ) return false;
     cookie.created = jar.cookies[idx].created;
     jar.cookies.splice(idx, 1);
   }
