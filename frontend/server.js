@@ -32,7 +32,8 @@ const STATIC_HEADERS = {
     "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   "x-frame-options": "DENY",
   "x-content-type-options": "nosniff",
-  "referrer-policy": "no-referrer",
+  // same-origin (not no-referrer): form POSTs must carry a real Origin for the Worker's CSRF checks.
+  "referrer-policy": "same-origin",
   "cache-control": "no-cache",
 };
 

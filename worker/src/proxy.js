@@ -53,6 +53,14 @@ const STRIP_RESPONSE_HEADERS = [
   "server-timing",
 ];
 
+export const PROXIED_CSP = [
+  "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:",
+  "connect-src 'self'",
+  "form-action 'self'",
+  "base-uri 'self'",
+  "frame-ancestors 'self'",
+].join("; ");
+
 const BLOCKED_METHODS = new Set(["CONNECT", "TRACE", "TRACK"]);
 
 /** Recover the real page URL from the Referer the browser sent to the proxy. */
@@ -145,6 +153,9 @@ export async function proxyRequest(request, env, ctx, cfg, session, deps = {}) {
   for (const h of STRIP_RESPONSE_HEADERS) out.delete(h);
   out.set("referrer-policy", "same-origin");
   out.set("x-content-type-options", "nosniff");
+  // Containment: proxied pages may only load from / connect to the proxy origin itself. Anything
+  // the URL rewriting misses is blocked instead of leaking a direct request to the target site.
+  if (cfg.strictCsp) out.set("content-security-policy", PROXIED_CSP);
 
   // Redirects: rewrite Location so the browser follows through the proxy.
   if (upstream.status >= 300 && upstream.status < 400 && upstream.headers.has("location")) {

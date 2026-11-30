@@ -21,6 +21,8 @@ export function loadConfig(env = {}) {
     rateLimitPerMinute: Number(env.RATE_LIMIT_PER_MINUTE || 300),
     upstreamTimeoutMs: Number(env.UPSTREAM_TIMEOUT_MS || 30000),
     enableWebSocket: env.ENABLE_WEBSOCKET !== "false",
+    // CSP on proxied responses that confines the page to the proxy origin (blocks direct leaks).
+    strictCsp: env.STRICT_CSP !== "false",
     // Same-origin behind the relay -> Lax; split origins (direct mode) -> None.
     sameSite: env.RELAY_SECRET ? "Lax" : "None",
   };

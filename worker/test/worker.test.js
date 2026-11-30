@@ -110,7 +110,8 @@ test("HTML is proxied, rewritten with tokens, sanitised; cookies persisted", asy
   assert.ok(body.includes("/__px/client.js"));
   assert.ok(body.includes('"name":"pref"'));
   assert.ok(!body.includes('"name":"sid"'));
-  assert.equal(r1.headers.get("content-security-policy"), null);
+  assert.match(r1.headers.get("content-security-policy"), /^default-src 'self' 'unsafe-inline'/, "upstream CSP replaced by the containment CSP");
+  assert.match(r1.headers.get("content-security-policy"), /connect-src 'self'/);
   assert.equal(r1.headers.get("x-frame-options"), null);
   assert.equal(r1.headers.get("x-proxy-target"), null, "target is not leaked in headers");
   assert.equal(r1.headers.get("set-cookie"), null, "upstream cookies are not leaked to the browser");

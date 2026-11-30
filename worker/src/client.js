@@ -129,6 +129,7 @@ export const CLIENT_JS = String.raw`(function () {
     var n = String(name).toLowerCase();
     if (URL_ATTRS[n] && !(this.tagName === "BASE")) value = toProxy(value);
     else if (n === "srcset") value = rewriteSrcset(value);
+    else if (n === "style" && typeof rewriteCss === "function") value = rewriteCss(String(value));
     return sa.call(this, name, value);
   };
   function rewriteSrcset(v) {
@@ -158,6 +159,89 @@ export const CLIENT_JS = String.raw`(function () {
   patchProp(window.HTMLAnchorElement, "href");
   patchProp(window.HTMLFormElement, "action");
   patchProp(window.HTMLEmbedElement, "src");
+
+  // Dynamic CSS: scripts (e.g. MediaWiki's mw.loader) inject <style> text and CSSOM rules whose
+  // url()/@import would otherwise make the browser contact the target site directly.
+  var CSS_URL = /url\(\s*(['"]?)([^'")]*?)\1\s*\)/gi;
+  var CSS_IMPORT = /@import\s+(['"])([^'"]+)\1/gi;
+  function rewriteCss(css) {
+    if (typeof css !== "string" || (css.indexOf("url(") < 0 && css.indexOf("@import") < 0)) return css;
+    return css
+      .replace(CSS_URL, function (m, q, u) {
+        var t = u.trim();
+        if (!t || t.charAt(0) === "#" || SKIP.test(t) || isProxied(t)) return m;
+        return "url(" + q + toProxy(t) + q + ")";
+      })
+      .replace(CSS_IMPORT, function (m, q, u) { return isProxied(u) ? m : "@import " + q + toProxy(u) + q; });
+  }
+  window.__pxRewriteCss = rewriteCss;
+  function isStyle(el) { return el && el.nodeType === 1 && el.tagName === "STYLE"; }
+  function fixTextFor(parent, node) {
+    if (isStyle(parent) && node && node.nodeType === 3) {
+      var r = rewriteCss(node.data);
+      if (r !== node.data) node.data = r;
+    }
+  }
+  function fixStyleEl(el) {
+    var t = el.textContent, r = rewriteCss(t);
+    if (r !== t) el.textContent = r;
+  }
+  var nAppend = Node.prototype.appendChild, nInsert = Node.prototype.insertBefore;
+  Node.prototype.appendChild = function (node) {
+    fixTextFor(this, node);
+    if (isStyle(node)) fixStyleEl(node);
+    return nAppend.call(this, node);
+  };
+  Node.prototype.insertBefore = function (node, ref) {
+    fixTextFor(this, node);
+    if (isStyle(node)) fixStyleEl(node);
+    return nInsert.call(this, node, ref);
+  };
+  patchProp(window.HTMLStyleElement, "innerHTML", rewriteCss);
+  (function () {
+    var d = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+    if (!d || !d.set) return;
+    Object.defineProperty(Node.prototype, "textContent", {
+      configurable: true, enumerable: d.enumerable,
+      get: function () { return d.get.call(this); },
+      set: function (v) { d.set.call(this, isStyle(this) ? rewriteCss(v == null ? "" : String(v)) : v); }
+    });
+  })();
+  if (window.CSSStyleSheet) {
+    var ir = CSSStyleSheet.prototype.insertRule;
+    CSSStyleSheet.prototype.insertRule = function (rule, i) { return ir.call(this, rewriteCss(String(rule)), i); };
+    ["replace", "replaceSync"].forEach(function (fn) {
+      var o = CSSStyleSheet.prototype[fn];
+      if (o) CSSStyleSheet.prototype[fn] = function (text) { return o.call(this, rewriteCss(String(text))); };
+    });
+  }
+  if (window.CSSStyleDeclaration) {
+    var sp = CSSStyleDeclaration.prototype.setProperty;
+    CSSStyleDeclaration.prototype.setProperty = function (k, v, pr) { return sp.call(this, k, rewriteCss(v == null ? v : String(v)), pr); };
+    var cd = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, "cssText");
+    if (cd && cd.set) Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", {
+      configurable: true, get: function () { return cd.get.call(this); },
+      set: function (v) { cd.set.call(this, rewriteCss(String(v))); }
+    });
+  }
+  // Backstop for anything that slipped through (parser-inserted or exotic insertion paths).
+  try {
+    new MutationObserver(function (muts) {
+      muts.forEach(function (m) {
+        if (m.type === "characterData") { var p = m.target.parentNode; if (isStyle(p)) fixStyleEl(p); return; }
+        if (m.type === "attributes") {
+          var v = m.target.getAttribute("style"), r = rewriteCss(v);
+          if (r !== v) sa.call(m.target, "style", r);
+          return;
+        }
+        m.addedNodes.forEach(function (n) {
+          if (isStyle(n)) fixStyleEl(n);
+          else if (n.nodeType === 3 && isStyle(n.parentNode)) fixStyleEl(n.parentNode);
+          else if (n.querySelectorAll) n.querySelectorAll("style").forEach(fixStyleEl);
+        });
+      });
+    }).observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["style"] });
+  } catch (e) {}
 
   // Script-visible cookies (non-HttpOnly), synchronised with the server-side jar.
   var jar = {};
