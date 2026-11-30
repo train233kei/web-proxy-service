@@ -8,12 +8,12 @@ import { proxyWebSocket } from "./websocket.js";
 import { parseSetCookie, storeCookie } from "./cookies.js";
 import { CLIENT_JS } from "./client.js";
 
-export const VERSION = "1.0.0";
+export const VERSION = "2.0.0";
 const rateBuckets = new Map();
 
-function rateLimited(request, cfg) {
+function rateLimited(ip, cfg) {
   if (!cfg.rateLimitPerMinute) return false;
-  const ip = request.headers.get("cf-connecting-ip") || "local";
+  ip = ip || "local";
   const now = Date.now();
   const minute = Math.floor(now / 60000);
   const b = rateBuckets.get(ip);
@@ -68,6 +68,43 @@ h1{font-size:20px;margin:0 0 8px}code{background:#1e2230;padding:2px 6px;border-
   return json({ error: { status, code, message } }, status);
 }
 
+function safeEqual(a, b) {
+  a = String(a || "");
+  b = String(b || "");
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) diff |= (a.charCodeAt(i) | 0) ^ (b.charCodeAt(i) | 0);
+  return diff === 0 && a.length > 0;
+}
+
+/**
+ * Relay gate. When RELAY_SECRET is set the Worker is only reachable through the Render relay:
+ * requests must carry the shared secret in X-PX-Relay, and are re-addressed to PUBLIC_ORIGIN so
+ * every generated URL, cookie and Origin check uses the onrender.com origin the browser sees.
+ * Returns { request, clientIp }.
+ */
+export function relayGate(request, env, cfg) {
+  const direct = { request, clientIp: request.headers.get("cf-connecting-ip") };
+  if (!env.RELAY_SECRET) return direct;
+  const url = new URL(request.url);
+  if (!safeEqual(request.headers.get("x-px-relay"), env.RELAY_SECRET)) {
+    throw new ProxyError(403, "direct_access_forbidden", "このプロキシはフロントエンド経由でのみ利用できます。");
+  }
+  // Never let a proxied page target the Worker's own hostname.
+  cfg.blockedHosts.push(url.hostname.toLowerCase());
+  const pub = env.PUBLIC_ORIGIN || cfg.frontendUrl;
+  const target = pub ? new URL(url.pathname + url.search, pub) : url;
+  const headers = new Headers(request.headers);
+  const clientIp = headers.get("x-px-client-ip") || direct.clientIp;
+  headers.delete("x-px-relay");
+  headers.delete("x-px-client-ip");
+  const init = { method: request.method, headers, redirect: "manual" };
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    init.body = request.body;
+    init.duplex = "half"; // required by undici (Node tests) for streaming bodies; ignored by Workers
+  }
+  return { request: new Request(target.href, init), clientIp };
+}
+
 /** Read the "url" field from a JSON or form-encoded POST body. */
 async function readInput(request) {
   const ct = (request.headers.get("content-type") || "").toLowerCase();
@@ -102,7 +139,7 @@ async function withSession(request, env, cfg, fn, ctx = {}) {
   if (session.isNew && res.status !== 101) {
     const secure = new URL(request.url).protocol === "https:";
     const r = new Response(res.body, res);
-    r.headers.append("set-cookie", sessionCookieHeader(session.id, cfg.sessionTtl, secure));
+    r.headers.append("set-cookie", sessionCookieHeader(session.id, cfg.sessionTtl, secure, cfg.sameSite));
     return r;
   }
   return res;
@@ -110,11 +147,18 @@ async function withSession(request, env, cfg, fn, ctx = {}) {
 
 export async function handle(request, env = {}, ctx = {}, deps = {}) {
   const cfg = loadConfig(env);
-  const url = new URL(request.url);
-  const path = url.pathname;
+  let url = new URL(request.url);
 
   try {
-    if (rateLimited(request, cfg)) throw new ProxyError(429, "rate_limited", "Too many requests");
+    // Health stays reachable directly (no data, no proxying) for monitoring.
+    if (env.RELAY_SECRET && url.pathname === "/api/health" && !request.headers.has("x-px-relay")) {
+      return json({ ok: true, version: VERSION, relayOnly: Boolean(env.RELAY_SECRET) });
+    }
+    const gated = relayGate(request, env, cfg);
+    request = gated.request;
+    url = new URL(request.url);
+    const path = url.pathname;
+    if (rateLimited(gated.clientIp, cfg)) throw new ProxyError(429, "rate_limited", "Too many requests");
 
     if (request.method === "OPTIONS" && path.startsWith("/api/")) {
       return new Response(null, { status: 204, headers: corsHeaders(request, cfg) });
@@ -126,7 +170,7 @@ export async function handle(request, env = {}, ctx = {}, deps = {}) {
     }
 
     if (path === "/api/health") {
-      return json({ ok: true, version: VERSION, store: env.SESSION_DO ? "durable_object" : env.SESSIONS ? "kv" : "memory", websocket: cfg.enableWebSocket, allowlist: cfg.allowedHosts.length > 0 }, 200, corsHeaders(request, cfg));
+      return json({ ok: true, version: VERSION, store: env.SESSION_DO ? "durable_object" : env.SESSIONS ? "kv" : "memory", relayOnly: Boolean(env.RELAY_SECRET), websocket: cfg.enableWebSocket, allowlist: cfg.allowedHosts.length > 0 }, 200, corsHeaders(request, cfg));
     }
 
     if (path === "/api/resolve") {
@@ -184,7 +228,7 @@ export async function handle(request, env = {}, ctx = {}, deps = {}) {
       const session = await Session.load(request, env, cfg.sessionTtl);
       await session.destroy();
       const secure = url.protocol === "https:";
-      const headers = new Headers({ "set-cookie": clearSessionCookieHeader(secure), "cache-control": "no-store" });
+      const headers = new Headers({ "set-cookie": clearSessionCookieHeader(secure, cfg.sameSite), "cache-control": "no-store" });
       if (cfg.frontendUrl) {
         headers.set("location", cfg.frontendUrl + (cfg.frontendUrl.includes("?") ? "&" : "?") + "cleared=1");
         return new Response(null, { status: 303, headers });

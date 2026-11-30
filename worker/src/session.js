@@ -58,15 +58,20 @@ export function readSessionId(request) {
   return null;
 }
 
-// SameSite=None so the session survives the cross-site top-level POST from the frontend to /go.
-// CSRF is mitigated because every proxy URL carries a token bound to this session's key,
-// and state-changing endpoints check the Origin header.
-export function sessionCookieHeader(id, ttl, secure = true) {
-  return `${SESSION_COOKIE}=${id}; Path=/; Max-Age=${ttl}; HttpOnly; ${secure ? "SameSite=None; Secure" : "SameSite=Lax"}`;
+// Behind the Render relay the frontend and the proxy share one origin, so SameSite=Lax is enough.
+// Without the relay (frontend on another origin) SameSite=None keeps the session across the
+// cross-site POST to /go; CSRF is then mitigated by session-bound tokens and Origin checks.
+export function sessionCookieHeader(id, ttl, secure = true, sameSite = "None") {
+  return `${SESSION_COOKIE}=${id}; Path=/; Max-Age=${ttl}; HttpOnly; ${attrs(secure, sameSite)}`;
 }
 
-export function clearSessionCookieHeader(secure = true) {
-  return `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; ${secure ? "SameSite=None; Secure" : "SameSite=Lax"}`;
+export function clearSessionCookieHeader(secure = true, sameSite = "None") {
+  return `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; ${attrs(secure, sameSite)}`;
+}
+
+function attrs(secure, sameSite) {
+  if (!secure) return "SameSite=Lax";
+  return sameSite === "Lax" ? "SameSite=Lax; Secure" : "SameSite=None; Secure";
 }
 
 export class Session {

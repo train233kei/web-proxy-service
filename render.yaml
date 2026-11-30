@@ -1,20 +1,15 @@
 services:
+  # Frontend + server-side relay. Browsers only ever talk to this service.
   - type: web
-    runtime: static
-    name: web-proxy-frontend
+    runtime: node
+    name: web-proxy
+    plan: free
     rootDir: frontend
-    buildCommand: node build.js
-    staticPublishPath: .
+    buildCommand: node --version
+    startCommand: node server.js
+    healthCheckPath: /healthz
     envVars:
-      - key: PROXY_BASE
+      - key: WORKER_URL
         value: https://web-proxy-worker.train233kei.workers.dev
-    headers:
-      - path: /*
-        name: X-Frame-Options
-        value: DENY
-      - path: /*
-        name: Referrer-Policy
-        value: no-referrer
-      - path: /*
-        name: Content-Security-Policy
-        value: "default-src 'self'; connect-src 'self' https://*.workers.dev; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'"
+      - key: RELAY_SECRET
+        sync: false   # same value as the Worker secret RELAY_SECRET

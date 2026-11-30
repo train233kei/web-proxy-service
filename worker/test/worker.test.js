@@ -343,3 +343,68 @@ test("Durable Object store: clear deletes the jar; alarm expires it", async () =
   await ns.instances.get("x").alarm();
   assert.equal((await stub.fetch("https://session.internal/jar", { method: "GET" })).status, 404);
 });
+
+// --- Relay-only mode (browser talks to Render only) --------------------------------------------
+const RELAY = { ...env, RELAY_SECRET: "relay-secret-123", PUBLIC_ORIGIN: "https://front.example" };
+const relayed = (url, init = {}) => {
+  const h = new Headers(init.headers);
+  h.set("x-px-relay", "relay-secret-123");
+  h.set("x-px-client-ip", "198.51.100.9");
+  return req(url, { ...init, headers: h });
+};
+
+test("relay mode: direct access to the Worker is refused", async () => {
+  const s = newSession();
+  for (const r of [
+    req(s.p("https://site.example/"), { headers: { cookie: s.cookie } }),
+    req(`${O}/go`, form({ url: "https://site.example/" })),
+    req(s.p("https://site.example/"), { headers: { cookie: s.cookie, "x-px-relay": "wrong" } }),
+  ]) assert.equal((await handle(r, RELAY)).status, 403);
+  const h = await handle(req(`${O}/api/health`), RELAY);
+  assert.equal(h.status, 200);
+  assert.equal((await h.json()).relayOnly, true);
+});
+
+test("relay mode: URLs, Location and the session cookie use the public (Render) origin", async () => {
+  const r = await handle(relayed(`${O}/go`, form({ url: "https://site.example/a" })), RELAY);
+  assert.equal(r.status, 303);
+  const loc = r.headers.get("location");
+  assert.ok(loc.startsWith("https://front.example/p/"), loc);
+  assert.ok(!loc.includes("site.example"));
+  const sc = r.headers.get("set-cookie");
+  assert.match(sc, /SameSite=Lax; Secure/);
+  assert.ok(!/Domain=/i.test(sc));
+
+  const sid = sessionCookie(r);
+  const up = mockUpstream({
+    "https://site.example/a": (u, init) => {
+      const h = new Headers(init.headers);
+      assert.equal(h.get("x-px-relay"), null, "relay secret must never reach the target site");
+      assert.equal(h.get("x-px-client-ip"), null);
+      return new Response('<a href="/b">b</a>', { headers: { "content-type": "text/html" } });
+    },
+  });
+  const page = await handle(relayed(loc.replace("https://front.example", O), { headers: { cookie: `__pxs=${sid}` } }), RELAY, {}, up);
+  const html = await page.text();
+  assert.match(html, /href="https:\/\/front\.example\/p\/[A-Za-z0-9_-]+"/);
+  assert.ok(!html.includes(O), "Worker origin must not appear in rewritten pages");
+});
+
+test("relay mode: cookie endpoint Origin check uses the public origin; Worker host is not a valid target", async () => {
+  const r = await handle(relayed(`${O}/go`, form({ url: "https://site.example/" })), RELAY);
+  const sid = sessionCookie(r);
+  const ok = await handle(relayed(`${O}/__px/cookie`, { method: "POST", headers: { cookie: `__pxs=${sid}`, origin: "https://front.example", "content-type": "application/json" }, body: JSON.stringify({ url: "https://site.example/", cookie: "x=1" }) }), RELAY);
+  assert.equal(ok.status, 200);
+  const bad = await handle(relayed(`${O}/__px/cookie`, { method: "POST", headers: { cookie: `__pxs=${sid}`, origin: O, "content-type": "application/json" }, body: "{}" }), RELAY);
+  assert.equal(bad.status, 403);
+  const self = await handle(relayed(`${O}/go`, form({ url: O + "/" })), RELAY);
+  assert.equal(self.status, 403);
+});
+
+test("relay mode: rate limit keys on the client IP forwarded by the relay", async () => {
+  const e = { ...RELAY, RATE_LIMIT_PER_MINUTE: "2" };
+  const mk = (ip) => req(`${O}/api/resolve`, { method: "POST", headers: { "x-px-relay": "relay-secret-123", "x-px-client-ip": ip, "content-type": "application/json" }, body: '{"url":"https://site.example/"}' });
+  await handle(mk("192.0.2.1"), e); await handle(mk("192.0.2.1"), e);
+  assert.equal((await handle(mk("192.0.2.1"), e)).status, 429);
+  assert.equal((await handle(mk("192.0.2.2"), e)).status, 200);
+});

@@ -1,7 +1,7 @@
 (function () {
   "use strict";
-  var cfg = window.PROXY_CONFIG || {};
-  var PROXY = String(cfg.proxyBase || "").replace(/\/+$/, "");
+  // Same origin: the Render server relays /go, /p/*, /ws/*, /api/*, /__px/* to the Worker.
+  var PROXY = "";
   var HISTORY_KEY = "relay.history.v1";
   var $ = function (id) { return document.getElementById(id); };
 
@@ -16,7 +16,7 @@
     localStorage.setItem("relay.theme", next);
   });
 
-  $("proxy-base").textContent = PROXY || "(未設定)";
+  $("proxy-base").textContent = location.host + "（サーバー側で Worker へ中継）";
   $("session-view").href = PROXY + "/__px/session";
   $("clear-form").action = PROXY + "/__px/clear";
 
@@ -61,7 +61,7 @@
   }
   $("clear-history").addEventListener("click", function () { localStorage.removeItem(HISTORY_KEY); renderHistory(); });
 
-  // Open the target through the Worker with a top-level form POST.
+  // Open the target with a same-origin top-level form POST (relayed to the Worker server-side).
   // The destination is only in the request body; the Worker answers with a redirect to an
   // opaque session-bound token URL, so it never shows up in the address bar, history or logs.
   function submitToProxy(target, newTab) {
@@ -87,7 +87,7 @@
     try {
       // Validate first (POST body, no URL in the query string) for instant feedback.
       var res = await fetch(PROXY + "/api/resolve", {
-        method: "POST", mode: "cors", credentials: "omit",
+        method: "POST", credentials: "same-origin",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ url: target })
       });
@@ -116,7 +116,7 @@
   });
 
   // Health check
-  fetch(PROXY + "/api/health", { mode: "cors" })
+  fetch(PROXY + "/api/health")
     .then(function (r) { return r.json(); })
     .then(function (d) {
       $("status").classList.add(d.ok ? "ok" : "bad");

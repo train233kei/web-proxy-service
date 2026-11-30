@@ -1,6 +1,8 @@
 {
   "name": "web-proxy-frontend",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "scripts": { "build": "node build.js" }
+  "description": "Frontend + server-side relay to the Cloudflare Worker (Render web service)",
+  "engines": { "node": ">=18" },
+  "scripts": { "start": "node server.js" }
 }
